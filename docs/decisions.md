@@ -166,7 +166,7 @@ Reading (hash input): canonical sorted-key JSON of `actionType`, `targetId`, `ta
 - There is one approval path, and it is not exposed as an MCP tool.
 - A second or concurrent approval of the same request gets `APPROVAL_ALREADY_CONSUMED` and changes nothing.
 - A cancelled, failed, or completed task cannot be approved (`APPROVAL_TASK_NOT_AWAITING`), and `ops_tickets` stays unchanged (`approve_requires_awaiting_approval`).
-- The digest detects corruption or partial tampering, including a payload changed after confirmation while `payload_hash` is left alone. Whoever can write both the payload and the hash can recompute it, so the operator reading the printed payload is the real control. Whether `gatekeeper_app_rw` may update `approvals` at all is OP3.
+- **Limit of the hash check:** the in-transaction check refuses a payload or `payload_hash` that changed after `npm run approve` read them for display, even if both were rewritten to match, but it cannot detect a payload and hash rewritten together before that read (for example by a compromised gateway that can write both), so the operator reading the printed payload is the only control against that. Whether `gatekeeper_app_rw` may update `approvals` at all is OP3.
 - The data source, target semantics, and generation time of `EXPORT_CSV_DRYRUN` are unspecified (OP5).
 
 ## ADR-005: Layered rate limiting and stateless MCP
