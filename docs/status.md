@@ -1,13 +1,19 @@
 # Status
 
-**Cards 1.1 to 1.3 are approved and in progress on branch `week1/foundation-core`.**
+**Snapshot (end of the Week 1 day run)**
+
+1. Task 0, Card 1.1 (`44b5d30`) and Card 1.2 (`932e191`) are accepted and pushed to `week1/foundation-core`.
+2. **Card 1.3 is BLOCKED** (`reject_count` 2). Its code is not committed and is not on the branch.
+3. Cause: the SQL guard accepts queries that exhaust PostgreSQL memory or run far past `statement_timeout`. No review found a read outside the four analytics tables.
+4. Needed: an Overlord decision on Card 1.3 (options below).
+5. Card 2.1 is not started. Nothing is merged or deployed.
 
 ## Current state
 
 - Phase: Week 1 build. The docs were merged into `main` by the Overlord via PR #1 (merge commit `bec39c2`).
-- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 to 1.3 are approved and in progress; no gate is recorded as closed. Cards 2.1 to 4.3 are not started.
-- `reject_count`: no card review is recorded here (0 for every card). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
-- `scripts/check.sh`: not present when this update was written. It is wired in Card 1.1.
+- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 is BLOCKED. Cards 2.1 to 4.3 are not started.
+- `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 (BLOCKED). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
+- `scripts/check.sh`: exists since Card 1.1. `CLAUDE.md` section 12 still says it does not.
 - Docs review: Round 3 was **REJECTED** for two files. Round 4 was accepted after a one-line fix (see below).
 
 ## Overlord decisions
@@ -173,7 +179,7 @@ SD1 is now resolved (query steps and their results require `read:db`). OP1 is re
 | --- | --- |
 | 1.1 | none open |
 | 1.2 | none open |
-| 1.3 | OP8, OP9 (verified by the card) |
+| 1.3 | **BLOCKED**, see [Card 1.3: BLOCKED](#card-13-blocked) |
 | 2.1 | OP10, OQ14, OQ15, OQ16, OQ21, SD2, SD3, DB5 |
 | 2.2 | OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB6 |
 | 2.3 | OP7, OQ15, OQ17, OP11 |
@@ -188,7 +194,7 @@ Residual risk, not a blocker: OP2. A process sharing the operator's OS user can 
 
 ## Card 1.2 verification results
 
-From a local run on PostgreSQL 16.16 (ephemeral cluster) with `bash scripts/check.sh`: unit 121 of 121 and integration 38 of 38 passed, `npm audit` found 0 vulnerabilities. The code was not yet committed. Lines refer to `tests/integration/dbRoles.test.ts`.
+From a local run on PostgreSQL 16.16 (ephemeral cluster) with `bash scripts/check.sh`: unit 121 of 121 and integration 38 of 38 passed, `npm audit` found 0 vulnerabilities. Committed as `932e191`. Lines refer to `tests/integration/dbRoles.test.ts`.
 
 | Behaviour | SQLSTATE | Test |
 | --- | --- | --- |
@@ -202,6 +208,78 @@ Also seen: `SET TRANSACTION READ WRITE` was accepted inside `BEGIN READ ONLY` un
 
 NOT verified here: `57014`, PostgreSQL 17, Neon or any pooler.
 
+## Card 1.3: BLOCKED
+
+Two independent reviews `REJECTED` the card. Both ran attack queries against a real PostgreSQL 16 through the guard and the query tool.
+
+| Review | Blocking findings | State |
+| --- | --- | --- |
+| 1 | `NOT MATERIALIZED` CTEs exhaust backend memory; row truncation blocks the event loop for seconds | both constructs fixed, confirmed by review 2 |
+| 2 | R1 and R2 below, and an incorrect record in this file (corrected here) | open |
+
+- **R1 (critical):** for `x.*`, `starColumns` in `src/policy/sqlGuard.ts` takes the matching range with the most columns. PostgreSQL takes the innermost. An outer table that reuses the name hides a heavy inner subquery, so the size limit is bypassed. A 620-character query reached about 2.1 GB in one backend and stopped (`53200`) only because the reviewer had capped process memory. The orchestrator confirmed that the guard accepts this query and refuses it without the outer table.
+- **R2:** large `numeric` multiplications inside one row are not interrupted by `statement_timeout`. A 1913-character query ran 14.8 s against a 3 s limit. The 2000-character cap limits this. The orchestrator confirmed that the guard accepts a query of this shape, but did not time it.
+- **Smaller:** the merged column weight of `JOIN ... USING` is missing from `SELECT *`. The reviewer found this by reading and did not measure it.
+- **Root cause:** the guard permits a wide SQL subset and predicts what the planner will do with it. Each prediction error is a denial of service, and PostgreSQL has no per-backend memory limit behind it.
+
+Options for the Overlord:
+
+1. **Narrow the subset (recommended).** Refuse reused range names and `x.*`, bound numeric literal and parameter size and multiplication, and allow little or no subquery nesting. Then one fresh review.
+2. **Patch only.** Take the innermost range, fix the `USING` weight, and bound numeric literals. Smallest change, but the prediction model stays.
+3. **Add an operating-system memory limit on PostgreSQL** as a second layer to either option. A managed service may not allow it.
+
+## Card 1.3 verification results
+
+The code and tests cited in this section are not committed.
+
+
+From local runs with Node 22.24.0 on an ephemeral PostgreSQL 16 cluster. `bash scripts/check.sh`: unit 390 of 390 and integration 78 of 78 passed, `npm audit` found 0 vulnerabilities. The second review then `REJECTED` the card (see above). This section records observations; it closes no gate. Source paths are under `node_modules/`.
+
+### SDK API names
+
+| Package | Names | Source |
+| --- | --- | --- |
+| `@modelcontextprotocol/server` 2.6.0 | `McpServer` (`registerTool`, `registerResource` with `cacheHint`), `createMcpHandler(factory, { legacy, maxRequestBodySize, logger, onerror })` returning `fetch` and `close`, the factory being called per request | `@modelcontextprotocol/server/dist/createMcpHandler-CUuLaePG.d.mts`, `dist/index.mjs`, `dist/mcp-BsZdsxbD.mjs` |
+| `@modelcontextprotocol/server/stdio` | `serveStdio(factory, { legacy, transport, onerror })`, `StdioServerTransport(stdin, stdout, { maxBufferSize })` | `@modelcontextprotocol/server/dist/stdio.d.mts`, `dist/stdio.mjs` |
+| `@modelcontextprotocol/node` 2.1.3 | `toNodeHandler({ fetch }, { maxRequestBodySize, onerror })` | `@modelcontextprotocol/node/dist/index.d.mts` |
+| `@modelcontextprotocol/client` 2.6.0 | `Client` with `versionNegotiation`, `StreamableHTTPClientTransport`, `StdioClientTransport` | `@modelcontextprotocol/client/dist/index.d.mts`, `dist/stdio.d.mts` |
+
+Two behaviours matter for the gateway: the SDK sends a thrown tool error's message to the client, and without a `logger` option it logs through `console`, whose `debug` writes to stdout.
+
+### Request headers
+
+This is what the SDK does (`@modelcontextprotocol/server/dist/src-Bhyim4Xz.mjs`, header and body cross-checks; `standardHeadersOf` in `dist/index.mjs`). **The specification text was not checked: TO VERIFY.**
+
+- A modern request needs `MCP-Protocol-Version` and `Mcp-Method`. `tools/call`, `prompts/get` and `resources/read` (also the tasks and events methods) need `Mcp-Name`, which may be Base64-wrapped.
+- Header names are matched without regard to case; values are compared exactly.
+- A missing or different value gives HTTP 400 with JSON-RPC error `-32020` (`tests/integration/transports.test.ts`).
+
+### Legacy handshake
+
+Observed in `tests/integration/transports.test.ts`, with `legacy: 'reject'`:
+
+- HTTP: `initialize` gives 400 and `-32022`; `GET` gives 405; no server is built.
+- stdio: `initialize` gives `-32022`, before and after the connection is modern. A request without the `_meta` envelope gives `-32022` before and `-32602` after.
+
+### Client compatibility
+
+| Client | Result |
+| --- | --- |
+| `@modelcontextprotocol/client` 2.6.0 | Defaults to the legacy era and is refused. Works with `versionNegotiation: { mode: { pin: '2026-07-28' } }`. |
+| Inspector CLI 2.20.0 over stdio | `--protocol-era modern` and `auto` work. `legacy`, and the default, are refused. |
+| Claude Code | TO VERIFY. Not run. |
+
+### libpg-query pin: 16.8.3
+
+- It matches the tested server (PostgreSQL 16) and is built from `pganalyze/libpg_query` 16-5.2.0 (`libpg-query/package.json`). The 17.8.3 build comes from a `constructive-io` fork.
+- `tests/unit/libpgQueryCompat.test.ts` records the AST shapes the guard reads, and that PG17 `JSON_TABLE` and `MERGE ... RETURNING` are parse errors. On a PostgreSQL 17 server such syntax is therefore refused.
+- PostgreSQL 17 itself was not run.
+
+### Server behaviour found by probing
+
+- Nested subqueries, single-use CTEs, nested `BETWEEN` and nested `IN`, each under 450 characters, ran a backend out of memory under `EXPLAIN` with a 2 GB limit per process. `statement_timeout` did not prevent it. The guard adds a bound on the expanded expression size, which finding R1 bypasses.
+- `SET temp_file_limit` and `set_config` of it give `42501` as `gatekeeper_ro`; exceeding it gives `53400`. Setting it with `ALTER ROLE` needs a superuser or a granted `SET` privilege, so `db/roles.sql` may fail on a managed service such as Neon (TO VERIFY).
+
 ## Checked
 
 - `@modelcontextprotocol/server` 2.6.0 and `zod` 4.6.7 exist on npm (checked by the orchestrator in this session).
@@ -209,24 +287,34 @@ NOT verified here: `57014`, PostgreSQL 17, Neon or any pooler.
 - Node 22.24.0, 24.24.0, and 26.15.0 are 2026-12-07 security releases per the nodejs.org index (checked by the orchestrator in this session).
 - Document reviews: round 1 to 4 architect and security-reviewer reviews, with the results above. The Round 4 acceptance covers the one-line fix at `tasks/BACKLOG.md:127`.
 
+- Cards 1.1 and 1.2: `bash scripts/check.sh`, run by the orchestrator, exited 0 (Card 1.2: unit 121, integration 38, `npm audit` 0 vulnerabilities). Reviewers read the code; they did not run it.
+- PostgreSQL 16.16 started as an ephemeral cluster in `/tmp/gatekeeper-pg16` on port 55432 and was stopped and deleted after each run.
+
+## Open notes for the Overlord
+
+- `lightningcss` (MPL-2.0, development only, through vitest) is marked "REUSE (proposal)" in `docs/third-party.md` and needs confirmation. The Card 1.3 SDK packages also carry CC-BY-4.0 for their documentation.
+- `src/db/pools.ts`: a transaction-ending statement that a callback does not await still lets `readOnly` return success. The client is destroyed, so no state leaks.
+- `gatekeeper_ro` can change its own password and default settings with `ALTER ROLE`. Grants cannot prevent this; the read-only transaction and the SQL guard must.
+- `docs/decisions.md` still says TO VERIFY for items recorded here. It is outside this run's write scope.
+
 ## NOT tested
 
-No build or test result for application code is recorded here. None of the following is recorded as built or run:
+Not built or not accepted:
 
-- Stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection.
+- PostgreSQL 17, Neon or any pooler, a real TLS connection, Node 26, and CI.
+
+- Stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection: run locally in the uncommitted Card 1.3 only.
 - Auth, token create and revoke, scopes, tenancy, rate limits, redaction, and the audit hash chain.
-- Database migrations, rollbacks, roles, `CONNECT` rights, triggers, and seed data. No SQL in the documents has been executed.
-- SQL guard, read tools, resources, injection telemetry, and manifest digest.
+- SQL guard, read tools, and manifest digest: uncommitted Card 1.3, BLOCKED. Injection telemetry is not built.
 - Task tools, approval and cancel CLIs, and the bounded runner.
 - The 30 adversarial cases, 20 benign cases, flood test, latency threshold, and Inspector CLI end-to-end run.
-- CI workflow, `npm audit`, and the license audit.
+- CI workflow.
 
 External facts still TO VERIFY:
 
 - Official OWASP MCP01 to MCP10 titles (especially MCP06 dual naming).
-- SDK API names (Card 1.3).
-- libpg-query PG 16/17 compatibility and pin (Card 1.3).
-- Header casing and specification rules for `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` (Card 1.3/2.3).
-- SQLSTATE `57014` by real run (Card 2.2). `25006`, `42501`, and refused connections are recorded under [Card 1.2 verification results](#card-12-verification-results).
+- libpg-query on PostgreSQL 17.
+- Specification rules for `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` (Card 1.3/2.3).
+- SQLSTATE `57014`: seen in Card 1.3 runs; the Card 2.2 gate is still open. `25006`, `42501`, and refused connections are recorded under [Card 1.2 verification results](#card-12-verification-results).
 - Neon limits and cold start.
-- Client compatibility with stateless 2026-07-28 (Card 1.3).
+- Claude Code compatibility with stateless 2026-07-28.
