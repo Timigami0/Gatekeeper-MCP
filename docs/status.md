@@ -186,6 +186,22 @@ SD1 is now resolved (query steps and their results require `read:db`). OP1 is re
 
 Residual risk, not a blocker: OP2. A process sharing the operator's OS user can read the approval token and secret. Real human-in-the-loop isolation requires a separate OS user or host.
 
+## Card 1.2 verification results
+
+From a local run on PostgreSQL 16.16 (ephemeral cluster) with `bash scripts/check.sh`: unit 121 of 121 and integration 38 of 38 passed, `npm audit` found 0 vulnerabilities. The code was not yet committed. Lines refer to `tests/integration/dbRoles.test.ts`.
+
+| Behaviour | SQLSTATE | Test |
+| --- | --- | --- |
+| Refused `CONNECT`, each of the four roles to the other database | `42501` | lines 196-202 |
+| Inside `BEGIN READ ONLY`, non-granted write or DDL as `gatekeeper_ro` | `25006` | lines 250-254 |
+| Inside `BEGIN READ ONLY`, non-granted read or function call | `42501` | lines 256-257 |
+| Outside a read-only transaction, those writes and DDL | `42501` | lines 210-225 |
+| Audit trigger on `UPDATE`, `DELETE`, `TRUNCATE` of `audit_events`, message `audit_events is append-only` | `42501` | lines 313-340 |
+
+Also seen: `SET TRANSACTION READ WRITE` was accepted inside `BEGIN READ ONLY` until the transaction had taken a snapshot. `src/db/pools.ts` takes one before any caller statement; after that the switch gives `25001` (lines 453-461).
+
+NOT verified here: `57014`, PostgreSQL 17, Neon or any pooler.
+
 ## Checked
 
 - `@modelcontextprotocol/server` 2.6.0 and `zod` 4.6.7 exist on npm (checked by the orchestrator in this session).
@@ -211,6 +227,6 @@ External facts still TO VERIFY:
 - SDK API names (Card 1.3).
 - libpg-query PG 16/17 compatibility and pin (Card 1.3).
 - Header casing and specification rules for `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` (Card 1.3/2.3).
-- SQLSTATE behaviour (`25006`, `42501`, `57014`, refused connections) by real run (Cards 1.2 and 2.2).
+- SQLSTATE `57014` by real run (Card 2.2). `25006`, `42501`, and refused connections are recorded under [Card 1.2 verification results](#card-12-verification-results).
 - Neon limits and cold start.
 - Client compatibility with stateless 2026-07-28 (Card 1.3).

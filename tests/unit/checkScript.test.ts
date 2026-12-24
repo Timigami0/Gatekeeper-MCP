@@ -13,13 +13,14 @@ interface Fixture {
   lockDependencies?: Record<string, string>;
   fail?: 'ci' | 'audit';
   source?: Record<string, string>;
+  failVitestProject?: string;
 }
 
 /**
  * Runs the real check.sh in a throwaway project. npm and the three tools are
  * fakes, so nothing is installed and this test cannot recurse into Vitest.
  */
-function runCheck({ lockDependencies, fail, source = {} }: Fixture = {}) {
+function runCheck({ lockDependencies, fail, source = {}, failVitestProject = 'none' }: Fixture = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'gk-check-'));
   dirs.push(dir);
   const put = (path: string, content: string, mode = 0o644) => {
@@ -40,7 +41,7 @@ function runCheck({ lockDependencies, fail, source = {} }: Fixture = {}) {
   mkdirSync(join(dir, 'scripts'));
   copyFileSync(join(ROOT, 'scripts/check.sh'), join(dir, 'scripts/check.sh'));
   for (const tool of ['tsc', 'eslint', 'vitest']) {
-    put(`node_modules/.bin/${tool}`, `#!/usr/bin/env bash\necho "${tool} $*" >> "${dir}/tools.log"\n`, 0o755);
+    put(`node_modules/.bin/${tool}`, `#!/usr/bin/env bash\necho "${tool} $*" >> "${dir}/tools.log"\n[[ "$*" != *"--project ${failVitestProject}"* ]]\n`, 0o755);
   }
   put(
     'fake-bin/npm',
@@ -94,7 +95,20 @@ describe('scripts/check.sh', () => {
   it('invokes tsc, eslint, and vitest', () => {
     const result = runCheck();
     expect(result.status, result.stderr).toBe(0);
-    expect(result.tools).toEqual(['tsc --noEmit', 'eslint . --max-warnings 0', 'vitest run']);
+    expect(result.tools).toEqual([
+      'tsc --noEmit',
+      'eslint . --max-warnings 0',
+      'vitest run --project unit',
+      'vitest run --project integration',
+    ]);
+  });
+
+  it('fails when the integration tests fail', () => {
+    const result = runCheck({ failVitestProject: 'integration' });
+    expect(result.status).not.toBe(0);
+    expect(result.tools.at(-1)).toBe('vitest run --project integration');
+    expect(result.stdout).not.toContain('all checks passed');
+    expect(result.calls).not.toContain('audit --audit-level=high --include=dev');
   });
 
   it.each([

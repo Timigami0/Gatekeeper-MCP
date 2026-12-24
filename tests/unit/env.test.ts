@@ -46,6 +46,8 @@ const weakUrls: Record<string, string> = {
   'too few distinct characters': url('aaaabbbbccccaaab'),
   'TLS disabled': `${url(PASSWORD)}?sslmode=disable`,
   'TLS disabled, mixed case': `${url(PASSWORD)}?sslmode=require&sslmode=DISABLE`,
+  'TLS without certificate check': `${url(PASSWORD)}?sslmode=no-verify`,
+  'TLS optional': `${url(PASSWORD)}?sslmode=prefer`,
 };
 
 const weakKeys: Record<string, string> = {
@@ -106,7 +108,7 @@ describe.each(NON_DEVELOPMENT)('loadConfig fails closed with NODE_ENV=%j', (node
   });
 });
 
-it.each(['require', 'verify-full'])('accepts sslmode=%s outside development', (mode) => {
+it.each(['require', 'verify-ca', 'verify-full'])('accepts sslmode=%s outside development', (mode) => {
   expect(problemsFor({ ...strong, APP_DATABASE_URL: `${url(PASSWORD)}?sslmode=${mode}` })).toEqual([]);
 });
 

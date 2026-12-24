@@ -32,6 +32,7 @@ const MIN_PASSWORD_DISTINCT = 8;
 const PLACEHOLDER = /password|passw0rd|change[-_ ]?me|replace|example|placeholder|secret|postgres|qwerty|letmein|123456/i;
 // Query parameters can override the URL's host, user, and password in the driver.
 const ALLOWED_QUERY_PARAMS = new Set(['sslmode', 'channel_binding']);
+const VERIFYING_SSL_MODES = new Set(['require', 'verify-ca', 'verify-full']);
 const MIN_KEY_HEX = 64;
 const MAX_KEY_HEX = 256;
 const MIN_KEY_DISTINCT = 10;
@@ -77,8 +78,11 @@ function checkDatabaseUrl(raw: string, strict: boolean): Check<string> {
   for (const name of url.searchParams.keys()) {
     if (!ALLOWED_QUERY_PARAMS.has(name)) return fail('has a query parameter that is not allowed');
   }
-  if (url.searchParams.getAll('sslmode').some((mode) => mode.toLowerCase() === 'disable')) {
-    return fail('must not disable TLS');
+  const sslModes = url.searchParams.getAll('sslmode');
+  if (sslModes.some((mode) => mode.toLowerCase() === 'disable')) return fail('must not disable TLS');
+  // The driver also knows modes such as no-verify, which accept any certificate.
+  if (sslModes.some((mode) => !VERIFYING_SSL_MODES.has(mode))) {
+    return fail('has an sslmode that is not allowed');
   }
   if (isWeakPassword(password, username)) return fail('has a missing or weak password');
   return { ok: true, value: raw };

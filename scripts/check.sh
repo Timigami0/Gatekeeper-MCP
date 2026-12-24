@@ -59,8 +59,12 @@ step 'typecheck'
 step 'eslint'
 ./node_modules/.bin/eslint . --max-warnings 0
 
-step 'tests'
-./node_modules/.bin/vitest run
+step 'unit tests'
+./node_modules/.bin/vitest run --project unit
+
+# Real PostgreSQL 16, never mocks. A server that cannot start fails the run (BLOCKED).
+step 'integration tests'
+./node_modules/.bin/vitest run --project integration
 
 step 'npm audit'
 npm audit --audit-level=high --include=dev
