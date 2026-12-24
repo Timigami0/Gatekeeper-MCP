@@ -3,6 +3,7 @@
  * every variable must be present and strong. Errors name the variable and never
  * carry its value. Approver and token-admin variables are never read here.
  */
+import { SCOPES, type Principal, type Scope } from '../auth/principal.js';
 
 export type Env = Readonly<Record<string, string | undefined>>;
 
@@ -129,4 +130,40 @@ export function loadConfig(env: Env): Config {
     throw new ConfigError(problems);
   }
   return Object.freeze({ isDevelopment, appDatabaseUrl, analyticsDatabaseUrl, auditHmacKey });
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ACTOR_ID = /^[A-Za-z0-9._:@-]{1,128}$/;
+
+/**
+ * The stdio identity: a trusted local operator boundary (ADR-003). There are no defaults
+ * and no relaxed mode, so all three variables are required even in development.
+ */
+export function loadStdioPrincipal(env: Env): Principal {
+  const problems: string[] = [];
+  const read = <T>(name: string, parse: (raw: string) => T | undefined, rule: string): T | undefined => {
+    const raw = env[name];
+    const value = raw === undefined || raw === '' ? undefined : parse(raw);
+    if (value === undefined) problems.push(`${name} ${raw === undefined || raw === '' ? 'is required' : rule}`);
+    return value;
+  };
+  const matching = (pattern: RegExp) => (raw: string) => (pattern.test(raw) ? raw : undefined);
+
+  const tenantId = read('GATEKEEPER_STDIO_TENANT_ID', matching(UUID), 'must be a UUID');
+  const actorId = read('GATEKEEPER_STDIO_ACTOR_ID', matching(ACTOR_ID), 'has characters or a length that are not allowed');
+  const scopes = read(
+    'GATEKEEPER_STDIO_SCOPES',
+    (raw) => {
+      const items = raw.split(',');
+      return items.every((item): item is Scope => (SCOPES as readonly string[]).includes(item))
+        ? new Set<Scope>(items)
+        : undefined;
+    },
+    `must be a comma-separated list of: ${SCOPES.join(', ')}`,
+  );
+
+  if (tenantId === undefined || actorId === undefined || scopes === undefined) {
+    throw new ConfigError(problems);
+  }
+  return Object.freeze({ tenantId, actorId, scopes });
 }

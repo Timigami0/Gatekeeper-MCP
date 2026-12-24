@@ -113,5 +113,8 @@ ALTER ROLE gatekeeper_ro SET statement_timeout = '3000ms';
 ALTER ROLE gatekeeper_ro SET lock_timeout = '1000ms';
 ALTER ROLE gatekeeper_ro SET idle_in_transaction_session_timeout = '5000ms';
 ALTER ROLE gatekeeper_ro SET search_path = analytics;
+-- Unlike those above, only a superuser can change this one, so the session cannot lift it.
+-- It bounds the disk that sorts, hashes and materialized CTEs of one session can use.
+ALTER ROLE gatekeeper_ro SET temp_file_limit = '64MB';
 
 COMMIT;

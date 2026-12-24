@@ -2,6 +2,7 @@
  * Gateway connection pools, one per database. Analytics work (gatekeeper_ro) can only run
  * through readOnly(). Approver and token-admin connections are never opened here.
  */
+import type { Duplex } from 'node:stream';
 import pg from 'pg';
 import type { Config } from '../config/env.js';
 import type { Logger } from '../log/logger.js';
@@ -39,14 +40,30 @@ const ENDS_TRANSACTION = new Set(['COMMIT', 'ROLLBACK', 'PREPARE']);
 
 const CONNECT_TIMEOUT_MS = 5000;
 
+/**
+ * The most one read-only transaction may receive from the server. The row and byte caps of
+ * a tool apply only after the driver has buffered the whole result, so this is what bounds
+ * the gateway's memory.
+ */
+export const MAX_RECEIVED_BYTES = 16 * 1024 * 1024;
+
 // Only the code and message: pg attaches the client, with its connection settings, to errors.
 function logConnectionError(logger: Logger, message: string, error: Error & { code?: string }): void {
   logger.error(message, { code: error.code, message: error.message });
 }
 
-function createPool(connectionString: string, config: Config, logger: Logger): pg.Pool {
+// date, timestamp, timestamptz and interval stay as the server's text. The driver would
+// otherwise turn them into objects, shifting a date by the local time zone.
+const TEXT_TYPES = new Set([1082, 1114, 1184, 1186]);
+const ANALYTICS_TYPES: pg.CustomTypesConfig = {
+  getTypeParser: ((oid: number, format?: 'text' | 'binary') =>
+    TEXT_TYPES.has(oid) ? (value: string) => value : pg.types.getTypeParser(oid, format as 'text')) as typeof pg.types.getTypeParser,
+};
+
+function createPool(connectionString: string, config: Config, logger: Logger, types?: pg.CustomTypesConfig): pg.Pool {
   const pool = new pg.Pool({
     connectionString,
+    ...(types === undefined ? {} : { types }),
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
     // The driver does not use TLS unless told to. An sslmode in the URL takes precedence.
     ...(config.isDevelopment ? {} : { ssl: { rejectUnauthorized: true } }),
@@ -63,6 +80,16 @@ function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
       // The server can end a checked-out session (idle in transaction) between queries.
       const onError = (error: Error) => logConnectionError(logger, 'database connection failed', error);
       client.on('error', onError);
+      // Counted as the bytes arrive, so an oversized result is cut off while it streams.
+      const { stream } = (client as unknown as { connection: { stream: Duplex } }).connection;
+      let received = 0;
+      const meter = (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_RECEIVED_BYTES) {
+          stream.destroy(Object.assign(new Error('result too large'), { code: 'RESULT_TOO_LARGE' }));
+        }
+      };
+      stream.on('data', meter);
       let open = true;
       // Set after a failed statement or one that ended the transaction. Nothing more is sent.
       let failed = false;
@@ -113,6 +140,7 @@ function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
           // The session is destroyed below.
         }
         client.off('error', onError);
+        stream.off('data', meter);
         client.release(broken);
       }
     },
@@ -121,7 +149,7 @@ function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
 }
 
 export function createPools(config: Config, logger: Logger): Pools {
-  const analytics = analyticsDb(createPool(config.analyticsDatabaseUrl, config, logger), logger);
+  const analytics = analyticsDb(createPool(config.analyticsDatabaseUrl, config, logger, ANALYTICS_TYPES), logger);
   const app = createPool(config.appDatabaseUrl, config, logger);
   return {
     analytics,

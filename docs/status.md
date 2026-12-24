@@ -3,7 +3,7 @@
 **Snapshot (end of the Week 1 day run)**
 
 1. Task 0, Card 1.1 (`44b5d30`) and Card 1.2 (`932e191`) are accepted and pushed to `week1/foundation-core`.
-2. **Card 1.3 is BLOCKED** (`reject_count` 2). Its code is not committed and is not on the branch.
+2. **Card 1.3 is BLOCKED** (`reject_count` 2). Its rejected code is saved on the branch as a backup only. **Do not merge the branch as it stands.**
 3. Cause: the SQL guard accepts queries that exhaust PostgreSQL memory or run far past `statement_timeout`. No review found a read outside the four analytics tables.
 4. Needed: an Overlord decision on Card 1.3 (options below).
 5. Card 2.1 is not started. Nothing is merged or deployed.
@@ -230,7 +230,7 @@ Options for the Overlord:
 
 ## Card 1.3 verification results
 
-The code and tests cited in this section are not committed.
+The code and tests cited in this section are committed as a backup of rejected work, not as accepted work.
 
 
 From local runs with Node 22.24.0 on an ephemeral PostgreSQL 16 cluster. `bash scripts/check.sh`: unit 390 of 390 and integration 78 of 78 passed, `npm audit` found 0 vulnerabilities. The second review then `REJECTED` the card (see above). This section records observations; it closes no gate. Source paths are under `node_modules/`.
@@ -303,9 +303,9 @@ Not built or not accepted:
 
 - PostgreSQL 17, Neon or any pooler, a real TLS connection, Node 26, and CI.
 
-- Stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection: run locally in the uncommitted Card 1.3 only.
+- Stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection: run locally in the rejected Card 1.3 only.
 - Auth, token create and revoke, scopes, tenancy, rate limits, redaction, and the audit hash chain.
-- SQL guard, read tools, and manifest digest: uncommitted Card 1.3, BLOCKED. Injection telemetry is not built.
+- SQL guard, read tools, and manifest digest: rejected Card 1.3, BLOCKED. Injection telemetry is not built.
 - Task tools, approval and cancel CLIs, and the bounded runner.
 - The 30 adversarial cases, 20 benign cases, flood test, latency threshold, and Inspector CLI end-to-end run.
 - CI workflow.

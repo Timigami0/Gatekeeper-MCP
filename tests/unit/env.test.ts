@@ -171,5 +171,5 @@ describe('boot', () => {
 it('keeps .env.example free of values', () => {
   const lines = readFileSync(`${ROOT}/.env.example`, 'utf8').split('\n');
   const assignments = lines.filter((line) => line !== '' && !line.startsWith('#'));
-  expect(assignments).toEqual(['NODE_ENV=', ...REQUIRED.map((name) => `${name}=`)]);
+  expect(assignments).toEqual(['NODE_ENV=', ...REQUIRED.map((name) => `${name}=`), 'GATEKEEPER_STDIO_TENANT_ID=', 'GATEKEEPER_STDIO_ACTOR_ID=', 'GATEKEEPER_STDIO_SCOPES=']);
 });
