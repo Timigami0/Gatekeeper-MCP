@@ -1,14 +1,39 @@
 # Status
 
-**Awaiting Overlord approval to begin Card 1.1.**
+**Cards 1.1 to 1.3 are approved and in progress on branch `week1/foundation-core`.**
 
 ## Current state
 
-- Phase: documentation only. No application code exists.
-- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md), none started. The breakdown is a proposal.
-- `reject_count`: 0 for every card (none has been reviewed). The docs review is at 3 (see below).
-- `scripts/check.sh`: does not exist. It is wired in Card 1.1.
-- Docs review round 3: **REJECTED** for two files, the third strike for the docs task. The Overlord authorized a tests-only Round 4 (see below).
+- Phase: Week 1 build. The docs were merged into `main` by the Overlord via PR #1 (merge commit `bec39c2`).
+- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 to 1.3 are approved and in progress; no gate is recorded as closed. Cards 2.1 to 4.3 are not started.
+- `reject_count`: no card review is recorded here (0 for every card). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
+- `scripts/check.sh`: not present when this update was written. It is wired in Card 1.1.
+- Docs review: Round 3 was **REJECTED** for two files. Round 4 was accepted after a one-line fix (see below).
+
+## Overlord decisions
+
+These are decisions, not proposals.
+
+- **OP3:** `gatekeeper_app_rw` gets `SELECT` only on `ops_tickets` and `api_tokens`, and `SELECT` plus `INSERT` only on `approvals` (no `UPDATE` or `DELETE`). Expiry is checked at read or consume, or via the approver role.
+- **OP4:** `gatekeeper_approver` gets `SELECT`, `INSERT`, `UPDATE` on `tenant_audit_heads` (for `FOR UPDATE` chain locking) and `INSERT` only on `audit_events` (no `UPDATE`, `DELETE`, or `TRUNCATE`).
+- **DB1:** analytics is shared across tenants for the MVP.
+
+## Adopted proposals
+
+The Overlord told the run to apply minimal conservative MVP defaults.
+
+- **DB1 (remainder):** the synthetic tables `analytics.customers`, `analytics.orders`, `analytics.support_metrics`, and `analytics.daily_revenue` form the `SELECT` allowlist. The seed's 10 poisoned and 20 benign rows go into `gatekeeper_analytics`, in free-text columns.
+- **DB2:** no fifth role is created. A database administrator account that no runtime process uses owns all objects and runs migrations.
+- **DB3:** an `AFTER INSERT` trigger on `tenants` creates the `tenant_audit_heads` row.
+- **DB4:** approval statuses are `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`. A stale `target_version` refusal rolls back and leaves the approval `PENDING`. There is no later marking in the MVP.
+
+## Docs not yet matching these decisions
+
+These are outside this run's write scope.
+
+- `docs/architecture.md`, `docs/decisions.md`, `docs/plan.md`, and `docs/requirements.md` still show OP3, OP4, and DB1 to DB4 as open or proposed. `docs/feature-map.md` does too, in its register.
+- This run names the migrations `0001_analytics_init.sql` and `0002_app_init.sql`. `tasks/BACKLOG.md` and `docs/architecture.md` say `0001_analytics` and `0002_app`.
+- Existing text in `tasks/BACKLOG.md` is also stale where this run's decisions apply: the "No card has started" line, the OP3, OP4 and DB1 to DB4 entries in the "Blocked by" lines of Cards 2.1 and 2.2, and the "proposal" wording for DB2 and the OP3 grant in Card 1.2. The run instructions name the `_init` migration files.
 
 ## Backup checkpoint
 
@@ -74,7 +99,7 @@ Second strike for the docs task. Ten blocking findings. Verdicts per file:
 - The Overlord authorized a tests-only Round 4 and a third push.
 - Added planned tests for: the confirmed-hash comparison, task row lock overlap (approve, request, runner commit, cancel), declined or missing confirmation, and requester token expiry mid-task. Extended three approval tests, including a secret passed as a command-line argument.
 - Reworded the hash-check limit sentence in `requirements.md`, `architecture.md`, and `decisions.md`, and added the rule for how `ADMIN_APPROVE_SECRET` is supplied in the first two.
-- This file was written before any Round 4 review. No Round 4 verdict is recorded here.
+- The Round 4 outcome is recorded below.
 
 ### Minor items (not blocking)
 
@@ -123,7 +148,12 @@ Second strike for the docs task. Ten blocking findings. Verdicts per file:
 
 - Added after the review. Both reviewers REJECTED `tasks/BACKLOG.md` and ACCEPTED `docs/requirements.md`, `docs/architecture.md`, `docs/decisions.md` and `docs/status.md`.
 - Blocking: the shared overlap setup in Card 2.2 uses a `RUNNING` fixture, but approval needs `AWAITING_APPROVAL`, so `approve_cancel_overlap_serialized` cannot pass on correct code. The claim case in Card 3.2 needs a claimable task.
-- Round 4 edits are not committed.
+
+### Round 4: accepted
+
+- A one-line fix followed the result above. Both reviewers then ACCEPTED `tasks/BACKLOG.md:127`.
+- Commit `2ff6368944983eee1db5ce8a272518d20175dfa9`. The earlier backup is `d78ed9a091776c19e6245fed7b9403234ad64631`.
+- The Overlord merged it into `main` via PR #1, merge commit `bec39c2`.
 
 ## Before further commits
 
@@ -133,20 +163,19 @@ Second strike for the docs task. Ten blocking findings. Verdicts per file:
 
 ## Needed from the Overlord
 
-- Approval to begin Card 1.1, including its dependencies: `typescript`, `@types/node`, `vitest`.
 - Approval of the proposed card split, which puts the approval core in Week 2 (Card 2.2).
 - Confirmation or correction of statements the documents mark "reading" or "proposal".
 - Decisions on the blockers below. Register: [`docs/plan.md`](plan.md#open-questions).
 
-SD1 is now resolved (query steps and their results require `read:db`). OP1 is resolved (Node range `^22.24.0 || ^24.24.0 || >=26.15.0`). DB1 (analytics tables, allowlist, seed target) blocks Cards 1.2 and 2.2.
+SD1 is now resolved (query steps and their results require `read:db`). OP1 is resolved (Node range `^22.24.0 || ^24.24.0 || >=26.15.0`). OP3, OP4, and DB1 to DB4 are resolved for this run (see above).
 
 | Card | Blockers |
 | --- | --- |
 | 1.1 | none open |
-| 1.2 | OP3, OP4, DB1, DB2, DB3, DB4 |
+| 1.2 | none open |
 | 1.3 | OP8, OP9 (verified by the card) |
-| 2.1 | OP10, OQ14, OQ15, OQ16, OQ21, SD2, SD3, DB3, DB5 |
-| 2.2 | OP3, OP4, OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB1, DB4, DB6 |
+| 2.1 | OP10, OQ14, OQ15, OQ16, OQ21, SD2, SD3, DB5 |
+| 2.2 | OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB6 |
 | 2.3 | OP7, OQ15, OQ17, OP11 |
 | 3.1 | OP5, OP6, OP10, OQ12, OQ13, OQ14, OQ15, SD4, SD5, DB6 |
 | 3.2 | OP6, OQ14, SD4, SD5, DB6 |
@@ -162,11 +191,11 @@ Residual risk, not a blocker: OP2. A process sharing the operator's OS user can 
 - `@modelcontextprotocol/server` 2.6.0 and `zod` 4.6.7 exist on npm (checked by the orchestrator in this session).
 - `libpg-query` npm latest was 18.3.0 (checked by the orchestrator in this session).
 - Node 22.24.0, 24.24.0, and 26.15.0 are 2026-12-07 security releases per the nodejs.org index (checked by the orchestrator in this session).
-- Document reviews: round 1, 2, and 3 architect and security-reviewer reviews, with the results above.
+- Document reviews: round 1 to 4 architect and security-reviewer reviews, with the results above. The Round 4 acceptance covers the one-line fix at `tasks/BACKLOG.md:127`.
 
 ## NOT tested
 
-No code exists, so none of the following has been built or run:
+No build or test result for application code is recorded here. None of the following is recorded as built or run:
 
 - Stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection.
 - Auth, token create and revoke, scopes, tenancy, rate limits, redaction, and the audit hash chain.
@@ -175,8 +204,6 @@ No code exists, so none of the following has been built or run:
 - Task tools, approval and cancel CLIs, and the bounded runner.
 - The 30 adversarial cases, 20 benign cases, flood test, latency threshold, and Inspector CLI end-to-end run.
 - CI workflow, `npm audit`, and the license audit.
-
-Also not done when this file was written: the Round 4 review.
 
 External facts still TO VERIFY:
 

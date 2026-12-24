@@ -47,7 +47,7 @@ The spec gives only the card range and a few notes (Card 1.3 verifies SDK API na
   - The SQLSTATE of a refused connection, and the precedence of `25006` over `42501` for a write inside `BEGIN READ ONLY`, are recorded from a real run.
   - `db/seed.sql` holds 10 poisoned and 20 benign rows.
   - OP3 and OP4 are decided before grants are written.
-- **Blocked by (open points):** OP3, OP4, DB1, DB2, DB3, DB4.
+- **Blocked by (open points):** OP3, OP4, DB1, DB2, DB3, DB4. Note: OP3, OP4 and DB1 to DB4 were resolved for this run (see `docs/status.md`).
 - **Introduces dependencies:** `pg`, `@types/pg` (proposal). Needs a local PostgreSQL 16 or 17, including `psql` if the proposed `scripts/migrate.sh` uses it.
 
 ### 1.3 SDK and libpg-query verification, transports
@@ -141,6 +141,12 @@ The spec gives only the card range and a few notes (Card 1.3 verifies SDK API na
 - **What this card does NOT prove:** shared-UID OS isolation. In single-OS-user development, including agents sharing the operator UID, mode 0600 on the inbox files does not block the agent from reading the token or secret. Real human-in-the-loop isolation requires a separate OS user or host. This card proves code-level separation only: separate DB role, separate env, approval absent from `/mcp`. It also does not prove rollback on audit failure for approval or `task_request_action` (3.1). Reading: the requester row is read without a lock, so a revocation that commits after that read, during the same transaction, is not seen.
 - **Blocked by (open points):** OP3, OP4, OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB1, DB4, DB6. OP2 is a recorded residual risk, not a blocker.
 - **Introduces dependencies:** none (uses `zod` and `libpg-query` from 1.3).
+- **Carry-forward notes** (numbers are the minor items in `docs/status.md`):
+  - 34: the argv-secret case leaves the code TBD and names no option. Set both so it cannot pass on a parse error. `APPROVAL_SECRET_INVALID` may fit.
+  - 35: "exactly ten codes" (REQ-APPR-011) should be limited to `APPROVAL_` codes, given the TBD not-confirmed and argv refusals.
+  - 36: the positive control for `approve_without_confirmation_applies_nothing` should pipe the same answer as case (c).
+  - 37: overlap case (i) needs the roles' `lock_timeout` (TBD) not to expire before the test commits. Also relevant to Card 3.1.
+  - 38: the hash-only second case does not state which removal turns it red.
 
 ### 2.3 Drop-count summary, gateway evals, flood test
 
@@ -182,6 +188,8 @@ The spec gives only the card range and a few notes (Card 1.3 verifies SDK API na
   - Reading (fail closed): a `PROPOSE_ACTION` step that requests an export needs `read:db` too.
 - **Blocked by (open points):** OP5, OP6, OP10, OQ12, OQ13, OQ14, OQ15, SD4, SD5, DB6. SD1 is resolved.
 - **Introduces dependencies:** none.
+- **Carry-forward notes** (numbers are the minor items in `docs/status.md`):
+  - 39: the step commit should state that the locked task read comes first, before any insert that references the task.
 
 ### 3.2 Runner bounds and crash safety
 
@@ -201,6 +209,10 @@ The spec gives only the card range and a few notes (Card 1.3 verifies SDK API na
   - `runner_propose_approve_complete_e2e` (`tests/integration/runner.test.ts`): the runner executes `PROPOSE_ACTION`, pauses at `AWAITING_APPROVAL`, `npm run approve` is run, and the task reaches `COMPLETED`; a break at any step turns it red. Reading: the requester uses HTTP with a real `api_tokens` row. Proposal (SD5, DB6): approval applies the action and writes `APPROVED`; the runner then locks the task row and moves a task with no remaining steps to `COMPLETED`. This write is not a step commit: it requires `status = 'APPROVED'` on the locked row, so the `status = 'RUNNING'` rule for step commits and lease updates does not apply to it. How the runner picks up an `APPROVED` task is open (DB6). Limit: a cancel that lands between the approval and this write shows `CANCELLED` although the action was already applied (SD5).
 - **Blocked by (open points):** OP6, OQ14, SD4, SD5, DB6.
 - **Introduces dependencies:** none.
+- **Carry-forward notes:**
+  - Minor item 40 (`docs/status.md`): the refused-step audit row partly touches SD3, which is not a Card 3.2 blocker.
+  - Reviewer gap A: the `APPROVED` to `COMPLETED` runner write has no overlap test. Name one in this card's gate work.
+  - Reviewer gap B: the lease re-runs need a matching unexpired lease in their fixtures.
 
 ### 3.3 CI and remaining adversarial cases
 
