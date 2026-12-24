@@ -1,14 +1,20 @@
 # Status
 
-**Awaiting Overlord approval to commit bootstrap + docs and begin Card 1.1.**
+**Awaiting Overlord approval to begin Card 1.1.**
 
 ## Current state
 
 - Phase: documentation only. No application code exists.
 - Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md), none started. The breakdown is a proposal.
-- `reject_count`: 0 for every card (none has been reviewed). The docs review is at 1 (see below).
+- `reject_count`: 0 for every card (none has been reviewed). The docs review is at 2 (see below).
 - `scripts/check.sh`: does not exist. It is wired in Card 1.1.
-- Docs review round 2: **PENDING**. No result yet.
+- Docs review round 2: **BLOCKED**, the second strike for the docs task. One final Round 3 fix round is authorized (see below).
+
+## Backup checkpoint
+
+- Commit `b1da6b67f1520223c0ea30af3fba27eabe824505`, "chore: save bootstrap and round-2 draft docs (not yet accepted)", pushed to `origin` branch `claude/relaxed-brown-2yjm3i`.
+- It is unsigned, on the Overlord's instruction. `main` was not touched.
+- The request for approval to commit bootstrap and docs is no longer pending: that was done as this backup.
 
 ## Docs review
 
@@ -31,17 +37,35 @@ The outcome was BLOCKED under per-verdict counting (`CLAUDE.md` section 8).
 ### Overlord clarification and fix round
 
 - For this session, parallel reviewer rejections in one review round count as 1 strike in total, not 2. `CLAUDE.md` is unchanged.
-- One fix round is authorized. It was applied to the seven documents above. Round 2 review is PENDING.
+- One fix round is authorized. It was applied to the seven documents above. The round 2 result is below.
 
-## Before committing
+### Round 2: BLOCKED
 
-- Set git `user.name` and `user.email`. The values are the Overlord's to choose.
+Second strike for the docs task. Ten blocking findings. Verdicts per file:
+
+| File | architect | security-reviewer |
+| --- | --- | --- |
+| `docs/requirements.md` | ACCEPTED | REJECTED |
+| `docs/architecture.md` | REJECTED | REJECTED |
+| `docs/decisions.md` | ACCEPTED | REJECTED |
+| `docs/feature-map.md` | REJECTED | ACCEPTED |
+| `docs/plan.md` | ACCEPTED | ACCEPTED |
+| `docs/status.md` | ACCEPTED | ACCEPTED |
+| `tasks/BACKLOG.md` | REJECTED | REJECTED |
+
+### Round 3
+
+- The Overlord authorized one final narrow fix round for the 10 findings and the minor items, applied to the seven documents.
+- This file was written before the Round 3 review. Its verdicts are reported to the Overlord separately and are not recorded here.
+
+## Before further commits
+
+- Check that git `user.name` and `user.email` are the values the Overlord chose.
 - Verify GitHub login `timigami0` and the `timigami0/Gatekeeper-MCP` remote (`CLAUDE.md` section 1).
 - No AI attribution trailers in commit messages (`CLAUDE.md` section 3).
 
 ## Needed from the Overlord
 
-- Approval to commit bootstrap + docs.
 - Approval to begin Card 1.1, including its dependencies: `typescript`, `@types/node`, `vitest`.
 - Approval of the proposed card split, which puts the approval core in Week 2 (Card 2.2).
 - Confirmation or correction of statements the documents mark "reading" or "proposal".
@@ -54,13 +78,13 @@ SD1 is now resolved (query steps and their results require `read:db`). OP1 is re
 | 1.1 | none open |
 | 1.2 | OP3, OP4, DB1, DB2, DB3, DB4 |
 | 1.3 | OP8, OP9 (verified by the card) |
-| 2.1 | OP10, OQ14, OQ15, OQ16, SD2, SD3, DB3, DB5 |
-| 2.2 | OP3, OP4, OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, SD4, SD5, DB1, DB4, DB6 |
+| 2.1 | OP10, OQ14, OQ15, OQ16, OQ21, SD2, SD3, DB3, DB5 |
+| 2.2 | OP3, OP4, OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB1, DB4, DB6 |
 | 2.3 | OP7, OQ15, OQ17, OP11 |
-| 3.1 | OP5, OP6, OP10, OQ12, OQ13, OQ14, SD4, SD5, DB6 |
-| 3.2 | OP6, OQ14, SD5, DB6 |
-| 3.3 | OQ17, OP11 |
-| 4.1 | OP9 |
+| 3.1 | OP5, OP6, OP10, OQ12, OQ13, OQ14, OQ15, SD4, SD5, DB6 |
+| 3.2 | OP6, OQ14, SD4, SD5, DB6 |
+| 3.3 | OQ17, OQ22, OP11 |
+| 4.1 | OP6, OP9, SD4, DB6 |
 | 4.2 | OP7, OQ17, OQ18 |
 | 4.3 | none |
 
@@ -71,7 +95,7 @@ Residual risk, not a blocker: OP2. A process sharing the operator's OS user can 
 - `@modelcontextprotocol/server` 2.6.0 and `zod` 4.6.7 exist on npm (checked by the orchestrator in this session).
 - `libpg-query` npm latest was 18.3.0 (checked by the orchestrator in this session).
 - Node 22.24.0, 24.24.0, and 26.15.0 are 2026-12-07 security releases per the nodejs.org index (checked by the orchestrator in this session).
-- Document reviews: round 1 architect and security-reviewer reviews, with the results above.
+- Document reviews: round 1 and round 2 architect and security-reviewer reviews, with the results above.
 
 ## NOT tested
 
@@ -85,7 +109,7 @@ No code exists, so none of the following has been built or run:
 - The 30 adversarial cases, 20 benign cases, flood test, latency threshold, and Inspector CLI end-to-end run.
 - CI workflow, `npm audit`, and the license audit.
 
-Also not done: the round 2 review of the fixed documents.
+Also not done when this file was written: the Round 3 review of the fixed documents.
 
 External facts still TO VERIFY:
 

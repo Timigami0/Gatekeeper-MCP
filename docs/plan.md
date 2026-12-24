@@ -96,7 +96,7 @@ db/
     0001_analytics.rollback.sql
     0002_app.sql
     0002_app.rollback.sql
-  roles.sql                      gatekeeper_ro, gatekeeper_app_rw, gatekeeper_approver
+  roles.sql                      gatekeeper_ro, gatekeeper_app_rw, gatekeeper_approver, gatekeeper_token_admin
   seed.sql                       10 poisoned + 20 benign rows
 evals/
   adversarial-cases.json         30 cases
@@ -176,31 +176,34 @@ OP1 to OP10 are the same items as OQ1 to OQ10; text elsewhere uses the OPn spell
 | OQ1 (= OP1) | Node version range | 1.1 | RESOLVED: `^22.24.0 \|\| ^24.24.0 \|\| >=26.15.0` |
 | OQ2 (= OP2) | Shared OS user can read the approval token and secret | 2.2, 4.1 | PARTLY RESOLVED: boundary stated; residual risk remains (not a blocker) |
 | OQ3 (= OP3) | `gatekeeper_app_rw` could bypass approval at the DB level | 1.2, 2.2 | TO CONFIRM |
-| OQ4 (= OP4) | `gatekeeper_approver` grants | 1.2, 2.2 | PARTLY RESOLVED: may lock and update `tasks.status`; audit-head grant open |
-| OQ5 (= OP5) | `EXPORT_CSV_DRYRUN` source, targets, `previewRows` without `read:db` | 2.2, 3.1 | TO CONFIRM |
-| OQ6 (= OP6) | Runner process, trigger, `RECORD_FINDING` contents, step costs | 3.1, 3.2 | TO CONFIRM |
+| OQ4 (= OP4) | `gatekeeper_approver` grants | 1.2, 2.2 | PARTLY RESOLVED (may lock and update `tasks.status`; `api_tokens` read-only; audit-head grant open) |
+| OQ5 (= OP5) | `EXPORT_CSV_DRYRUN` source, targets, generation time | 2.2, 3.1 | PARTLY RESOLVED (`read:db` required for export request and `result_summary`; source, target meaning, generation time open) |
+| OQ6 (= OP6) | Runner process, trigger, `RECORD_FINDING` contents, step costs | 3.1, 3.2, 4.1 | TO CONFIRM |
 | OQ7 (= OP7) | Meaning of "blocked" for injection cases | 2.3, 4.2 | TO CONFIRM |
-| OQ8 (= OP8) | AST allowlist coverage of operators, casts, type names | 1.3, 2.2 | TO VERIFY with libpg-query in Card 1.3 |
+| OQ8 (= OP8) | AST allowlist coverage of operators, casts, type names | 1.3, 2.2 | PARTLY RESOLVED (`reg*` casts rejected; operators and other casts and type names TO VERIFY) |
 | OQ9 (= OP9) | Client compatibility with stateless 2026-07-28 | 1.3, 4.1 | TO VERIFY in Card 1.3 |
-| OQ10 (= OP10) | Authentication and DB roles of `cancel`, `token:create`, `token:revoke` | 2.1, 3.1 | TO CONFIRM |
+| OQ10 (= OP10) | Authentication and DB roles of `cancel`, `token:create`, `token:revoke`; audit row for the token commands | 2.1, 3.1 | PARTLY RESOLVED (token CLIs use `gatekeeper_token_admin`; `cancel` role and CLI authentication open) |
 | OQ11 | Truncation at the `rows` byte cap | 2.2 | TO CONFIRM |
 | OQ12 | Identical `task_enqueue` replay | 3.1 | TO CONFIRM |
-| OQ13 | Target and task matching, accepted task states, rejection, expiry, calling token | 2.2, 3.1 | PARTLY RESOLVED: same tenant and task state at approval |
+| OQ13 | Target and task matching, accepted task states, rejection, expiry, calling token | 2.2, 3.1 | PARTLY RESOLVED (same tenant; task state at approval; terminal tasks refused) |
 | OQ14 | stdio recheck and rate limit; audit `tokenId` of operator CLI rows | 2.1, 2.2, 3.1, 3.2 | PARTLY RESOLVED: variable names |
-| OQ15 | Status and error codes | 2.1, 2.2, 2.3 | PARTLY RESOLVED: `SQL_GUARD_REJECTED` |
+| OQ15 | Status and error codes | 2.1, 2.2, 2.3, 3.1 | PARTLY RESOLVED (`SQL_GUARD_REJECTED` and the ten `APPROVAL_` codes; wire mapping and other codes open) |
 | OQ16 | Whether the stdout ban covers operator CLIs | 2.1 | TO CONFIRM |
 | OQ17 | Meaning of "DB state unchanged" | 2.3, 3.3, 4.2 | TO CONFIRM |
 | OQ18 | p95 measurement | 4.2 | TO CONFIRM |
 | OQ19 | What `payload_hash` covers | 2.2 | TO CONFIRM |
+| OQ20 | Source of the `approved_by` value | 2.2 | TO CONFIRM |
+| OQ21 | Exact fields covered by the audit hash chain | 2.1 | TO CONFIRM |
+| OQ22 | What a manifest digest mismatch does (fails startup, CI, or both) | 2.2, 3.3 | TO CONFIRM |
 | OP11 | Full 30/30 evals arrive in Week 3, although the spec places evals in Weeks 1-2 | 2.3, 3.3 | TO CONFIRM |
 | SD1 | `read:db` for query steps and their results | 3.1 | RESOLVED: `read:db` required |
 | SD2 | stdio rate limiting | 2.1 | TO CONFIRM |
-| SD3 | Audit of authenticated denials; bucket position | 2.1 | TO CONFIRM |
-| SD4 | `PROPOSE_ACTION` relation to `task_request_action`; rejection command | 2.2, 3.1 | TO CONFIRM |
-| SD5 | Task state transitions | 2.2, 3.1, 3.2 | TO CONFIRM |
-| DB1 | Analytics tables, columns, `SELECT` allowlist, seed target database | 1.2, 2.2 | TO CONFIRM |
-| DB2 | Owner or migration role | 1.2 | TO CONFIRM |
+| SD3 | Audit of authenticated denials and refused approvals; bucket position | 2.1, 2.2 | TO CONFIRM (now also covers refused approvals) |
+| SD4 | `PROPOSE_ACTION` relation to `task_request_action`; rejection command | 2.2, 3.1, 3.2, 4.1 | TO CONFIRM |
+| SD5 | Task state transitions | 2.2, 3.1, 3.2 | PARTLY RESOLVED (terminal states named; other transitions open) |
+| DB1 | Analytics tables, columns, `SELECT` allowlist, seed target database | 1.2, 2.2 | PARTLY RESOLVED (analytics shared across tenants, per-tenant isolation post-MVP; tables, columns, allowlist, seed target open) |
+| DB2 | Owner or migration role | 1.2 | TO CONFIRM (four roles named; no owner or migration role) |
 | DB3 | Tenant creation and its audit head row | 1.2, 2.1 | TO CONFIRM |
 | DB4 | Approval statuses and stale version outcome | 1.2, 2.2 | TO CONFIRM |
 | DB5 | Token bucket and pre-auth window algorithms | 2.1 | TO CONFIRM |
-| DB6 | Path from `APPROVED` back to `RUNNING` | 2.2, 3.1, 3.2 | TO CONFIRM |
+| DB6 | Path from `APPROVED` back to `RUNNING` | 2.2, 3.1, 3.2, 4.1 | TO CONFIRM |
