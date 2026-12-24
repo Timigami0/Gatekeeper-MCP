@@ -1,0 +1,24 @@
+{
+  "name": "gatekeeper-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": "^22.24.0 || ^24.24.0 || >=26.15.0"
+  },
+  "scripts": {
+    "check": "bash scripts/check.sh",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "eslint": "10.17.0",
+    "tsx": "4.23.16",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2"
+  }
+}

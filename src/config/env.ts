@@ -1,0 +1,128 @@
+/**
+ * Gateway configuration. Fail closed: unless NODE_ENV is exactly 'development',
+ * every variable must be present and strong. Errors name the variable and never
+ * carry its value. Approver and token-admin variables are never read here.
+ */
+
+export type Env = Readonly<Record<string, string | undefined>>;
+
+export interface Config {
+  readonly isDevelopment: boolean;
+  readonly appDatabaseUrl: string;
+  readonly analyticsDatabaseUrl: string;
+  readonly auditHmacKey: Buffer;
+}
+
+export class ConfigError extends Error {
+  readonly problems: readonly string[];
+
+  constructor(problems: readonly string[]) {
+    super(`invalid configuration: ${problems.join('; ')}`);
+    this.name = 'ConfigError';
+    this.problems = problems;
+  }
+}
+
+type Check<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
+
+const MIN_PASSWORD_LENGTH = 16;
+const MIN_PASSWORD_DISTINCT = 8;
+const PLACEHOLDER = /password|passw0rd|change[-_ ]?me|replace|example|placeholder|secret|postgres|qwerty|letmein|123456/i;
+// Query parameters can override the URL's host, user, and password in the driver.
+const ALLOWED_QUERY_PARAMS = new Set(['sslmode', 'channel_binding']);
+const MIN_KEY_HEX = 64;
+const MAX_KEY_HEX = 256;
+const MIN_KEY_DISTINCT = 10;
+
+/** True when the whole string is one shorter unit repeated. */
+const isRepeated = (value: string): boolean => /^(.+?)\1+$/s.test(value);
+
+const distinct = (value: string): number => new Set(value).size;
+
+function isWeakPassword(password: string, username: string): boolean {
+  return (
+    password.length < MIN_PASSWORD_LENGTH ||
+    distinct(password) < MIN_PASSWORD_DISTINCT ||
+    isRepeated(password) ||
+    PLACEHOLDER.test(password) ||
+    // Very short user names would match random passwords by chance.
+    (username.length >= 4 && password.toLowerCase().includes(username.toLowerCase()))
+  );
+}
+
+function checkDatabaseUrl(raw: string, strict: boolean): Check<string> {
+  let url: URL;
+  let username: string;
+  let password: string;
+  try {
+    url = new URL(raw);
+    username = decodeURIComponent(url.username);
+    password = decodeURIComponent(url.password);
+  } catch {
+    return fail('is not a valid URL');
+  }
+  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    return fail('must be a postgres URL');
+  }
+  if (!strict) return { ok: true, value: raw };
+
+  // The decoded password is checked too, so percent-encoding does not get past this.
+  if (/\s/.test(raw) || /\s/.test(password)) return fail('contains whitespace');
+  if (url.hostname === '') return fail('must name a host');
+  if (!/^\/[^/]+$/.test(url.pathname)) return fail('must name a database');
+  if (username === '') return fail('must name a user');
+  if (url.hash !== '') return fail('must not have a fragment');
+  for (const name of url.searchParams.keys()) {
+    if (!ALLOWED_QUERY_PARAMS.has(name)) return fail('has a query parameter that is not allowed');
+  }
+  if (url.searchParams.getAll('sslmode').some((mode) => mode.toLowerCase() === 'disable')) {
+    return fail('must not disable TLS');
+  }
+  if (isWeakPassword(password, username)) return fail('has a missing or weak password');
+  return { ok: true, value: raw };
+}
+
+function checkHmacKey(raw: string, strict: boolean): Check<Buffer> {
+  const isHex = raw.length % 2 === 0 && /^[0-9a-f]+$/i.test(raw);
+  if (!strict) return { ok: true, value: Buffer.from(raw, isHex ? 'hex' : 'utf8') };
+
+  if (!isHex || raw.length < MIN_KEY_HEX || raw.length > MAX_KEY_HEX) {
+    return fail(`must be ${MIN_KEY_HEX} to ${MAX_KEY_HEX} hex characters, an even count`);
+  }
+  const hex = raw.toLowerCase();
+  const counts = new Map<string, number>();
+  for (const digit of hex) counts.set(digit, (counts.get(digit) ?? 0) + 1);
+  if (
+    distinct(hex) < MIN_KEY_DISTINCT ||
+    Math.max(...counts.values()) > hex.length / 4 ||
+    isRepeated(hex)
+  ) {
+    return fail('looks like a placeholder or has too little variety');
+  }
+  return { ok: true, value: Buffer.from(hex, 'hex') };
+}
+
+export function loadConfig(env: Env): Config {
+  const isDevelopment = env['NODE_ENV'] === 'development';
+  const strict = !isDevelopment;
+  const problems: string[] = [];
+
+  const read = <T>(name: string, check: (raw: string, strict: boolean) => Check<T>): T | undefined => {
+    const raw = env[name];
+    const result = raw === undefined || raw === '' ? fail('is required') : check(raw, strict);
+    if (result.ok) return result.value;
+    problems.push(`${name} ${result.reason}`);
+    return undefined;
+  };
+
+  const appDatabaseUrl = read('APP_DATABASE_URL', checkDatabaseUrl);
+  const analyticsDatabaseUrl = read('ANALYTICS_DATABASE_URL', checkDatabaseUrl);
+  const auditHmacKey = read('AUDIT_HMAC_KEY', checkHmacKey);
+
+  if (appDatabaseUrl === undefined || analyticsDatabaseUrl === undefined || auditHmacKey === undefined) {
+    throw new ConfigError(problems);
+  }
+  return Object.freeze({ isDevelopment, appDatabaseUrl, analyticsDatabaseUrl, auditHmacKey });
+}
