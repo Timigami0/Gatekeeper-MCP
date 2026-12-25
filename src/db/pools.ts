@@ -23,13 +23,18 @@ export interface Pools {
   end(): Promise<void>;
 }
 
-// SET LOCAL repeats the role defaults in every transaction (spec).
+// SET LOCAL repeats the role defaults in every transaction (spec). temp_file_limit is not
+// here: only a superuser may set it, so it stays a role setting.
 const BEGIN_READ_ONLY = [
   'BEGIN READ ONLY',
   "SET LOCAL statement_timeout = '3000ms'",
   "SET LOCAL lock_timeout = '1000ms'",
   "SET LOCAL idle_in_transaction_session_timeout = '5000ms'",
   'SET LOCAL search_path = analytics',
+  // The guard's parser reads strings this way. The role can change its own default.
+  'SET LOCAL standard_conforming_strings = on',
+  "SET LOCAL work_mem = '4MB'",
+  'SET LOCAL max_parallel_workers_per_gather = 0',
   // Takes the snapshot. Until then, SET TRANSACTION READ WRITE would still be accepted.
   'SELECT 1',
 ];
@@ -122,6 +127,10 @@ function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
           previous = next.catch(() => {});
           return next;
         });
+        // Statements the callback queued and did not await are checked too. Those not yet
+        // sent are refused.
+        open = false;
+        await previous;
         // A callback that caught the refusal still does not get a successful result.
         if (escaped) throw new Error('the read-only transaction was ended by a statement');
         return value;

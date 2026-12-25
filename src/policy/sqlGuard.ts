@@ -3,6 +3,15 @@
  * fields: anything not listed here is refused. Inside gatekeeper_analytics this is the only
  * control over catalog reads (ADR-001), so every doubt is a refusal.
  *
+ * The accepted language is deliberately small: one flat SELECT over at most three allowlisted
+ * tables. PostgreSQL has no per-backend memory limit and does not interrupt every operator, so
+ * the guard does not try to predict the cost of a wider language.
+ *
+ * Every expression gets a kind. Only `int` and `num` reach arithmetic, sum() and avg(), and
+ * they come from nothing but integer columns, short numeric literals, count(), length(),
+ * casts to an integer type and arithmetic on those. A string, a parameter or a text column
+ * never becomes numeric, so no wide number can reach an operator.
+ *
  * The parser is libpg-query for PostgreSQL 16. Its JSON omits default values (false, 0, "").
  */
 import { loadModule, parse } from 'libpg-query';
@@ -19,92 +28,112 @@ export class SqlGuardError extends Error {
   }
 }
 
-export const MAX_DEPTH = 64;
-export const MAX_NODES = 2000;
-/** FROM entries that are tables, CTE references or subqueries, over the whole statement. */
-export const MAX_FROM_ITEMS = 12;
-export const MAX_CTES = 8;
-/** SELECTs over the whole statement: set operation arms, subqueries and CTE bodies included. */
-export const MAX_SELECTS = 24;
-/** Result columns of any SELECT, `*` counted as the columns it expands to. */
-export const MAX_COLUMNS = 64;
-/**
- * Bound on the expression tree PostgreSQL may build. The planner copies the expression of a
- * subquery or CTE column into every reference to it, and BETWEEN and IN copy their left
- * operand, so nesting them grows exponentially: a few hundred characters exhaust server
- * memory, and neither MATERIALIZED defaults nor statement_timeout prevent it.
- */
-export const MAX_WEIGHT = 10_000;
+/** Expression and ORDER BY / GROUP BY nodes in the statement. */
+export const MAX_NODES = 300;
+/** Nesting of one expression. A chain of AND or OR counts as one level. */
+export const MAX_DEPTH = 16;
+/** Result columns, `*` counted as the columns it expands to. Also GROUP BY and ORDER BY entries. */
+export const MAX_COLUMNS = 20;
+/** So at most MAX_JOINS + 1 tables. */
+export const MAX_JOINS = 2;
+export const MAX_IN_ITEMS = 50;
+/** Arguments of coalesce, and branches of CASE. */
+export const MAX_ARGS = 8;
+/** Digits of a numeric literal. */
+export const MAX_NUMBER_DIGITS = 18;
+export const MAX_STRING_CHARS = 256;
+/** `*`, `/` and `%` in the statement. */
+export const MAX_PRODUCT_OPERATORS = 4;
+/** `+` and `-` in the statement. */
+export const MAX_SUM_OPERATORS = 10;
+/** LIKE does not check for interrupts: its cost per row is pattern length times text length. */
+export const MAX_LIKE_PATTERN_CHARS = 32;
+export const MAX_LIKE_OPERATORS = 2;
+/** lower, upper, length, date_trunc and casts to or from text, each of which may copy a whole cell. */
+export const MAX_SCALAR_CALLS = 8;
+/** Each DISTINCT aggregate has a sort of its own, of up to work_mem. */
+export const MAX_AGGREGATE_CALLS = 10;
 
 export const TABLE_SCHEMA = 'analytics';
-export const TABLE_COLUMNS: ReadonlyMap<string, readonly string[]> = new Map([
-  ['customers', ['id', 'name', 'region', 'notes', 'signed_up']],
-  ['orders', ['id', 'customer_id', 'status', 'amount_cents', 'memo', 'ordered_at']],
-  ['support_metrics', ['id', 'customer_id', 'subject', 'comment', 'response_minutes', 'recorded_at']],
-  ['daily_revenue', ['day', 'region', 'revenue_cents', 'order_count', 'annotation']],
-]);
-export const TABLES: readonly string[] = [...TABLE_COLUMNS.keys()];
 
-/**
- * The names a qualified reference may end in. PostgreSQL reads `alias.name` as a call of
- * function `name` on the row when there is no such column, so other names are refused.
- */
-const COLUMNS = new Set([...TABLE_COLUMNS.values()].flat());
-/** Every table has these, although no table lists them. */
+/** What an expression is, as far as the guard needs to know. `unknown` is a string or parameter. */
+export type Kind = 'int' | 'num' | 'text' | 'time' | 'interval' | 'bool' | 'unknown' | 'null';
+
+const table = (columns: Record<string, Kind>): ReadonlyMap<string, Kind> => new Map(Object.entries(columns));
+
+export const TABLE_KINDS: ReadonlyMap<string, ReadonlyMap<string, Kind>> = new Map([
+  ['customers', table({ id: 'int', name: 'text', region: 'text', notes: 'text', signed_up: 'time' })],
+  [
+    'orders',
+    table({ id: 'int', customer_id: 'int', status: 'text', amount_cents: 'int', memo: 'text', ordered_at: 'time' }),
+  ],
+  [
+    'support_metrics',
+    table({
+      id: 'int', customer_id: 'int', subject: 'text', comment: 'text', response_minutes: 'int', recorded_at: 'time',
+    }),
+  ],
+  [
+    'daily_revenue',
+    table({ day: 'time', region: 'text', revenue_cents: 'int', order_count: 'int', annotation: 'text' }),
+  ],
+]);
+export const TABLE_COLUMNS: ReadonlyMap<string, readonly string[]> = new Map(
+  [...TABLE_KINDS].map(([name, columns]) => [name, [...columns.keys()]]),
+);
+export const TABLES: readonly string[] = [...TABLE_KINDS.keys()];
+
+/** GROUP BY resolves a bare name to a system column before it looks at output names. */
 const SYSTEM_COLUMNS = new Set(['tableoid', 'ctid', 'xmin', 'xmax', 'cmin', 'cmax']);
+const AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max']);
+const DATE_UNITS = new Set(['year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second']);
+const COMPARISONS = new Set(['=', '<>', '<', '>', '<=', '>=']);
 
-const AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'bool_and', 'bool_or', 'every']);
-const SCALARS = new Set([
-  'lower', 'upper', 'length', 'char_length', 'abs', 'round', 'ceil', 'floor', 'trunc',
-  'date_trunc', 'date_part', 'substr', 'substring', 'strpos', 'btrim', 'ltrim', 'rtrim',
-]);
-/** pg_catalog forms the parser itself produces for SQL syntax such as TRIM and EXTRACT. */
-const SYNTAX_FUNCTIONS = new Set(['extract', 'btrim', 'ltrim', 'rtrim', 'substring', 'position']);
-
-/** Operators per expression kind. `||` is left out: repeated through CTEs it doubles values. */
-const COMPARISONS = ['=', '<>', '<', '>', '<=', '>='];
-const OPERATORS = new Map<string, ReadonlySet<string>>([
-  ['AEXPR_OP', new Set([...COMPARISONS, '+', '-', '*', '/', '%'])],
-  ['AEXPR_LIKE', new Set(['~~', '!~~'])],
-  ['AEXPR_ILIKE', new Set(['~~*', '!~~*'])],
-  ['AEXPR_IN', new Set(['=', '<>'])],
-  ['AEXPR_BETWEEN', new Set(['BETWEEN'])],
-  ['AEXPR_NOT_BETWEEN', new Set(['NOT BETWEEN'])],
-  ['AEXPR_DISTINCT', new Set(['='])],
-  ['AEXPR_NOT_DISTINCT', new Set(['='])],
-  ['AEXPR_NULLIF', new Set(['='])],
-]);
-
-const TYPES = new Set([
-  'text', 'int2', 'int4', 'int8', 'numeric', 'bool', 'date', 'timestamp', 'timestamptz', 'interval',
+/** Each allowed cast target: its kind, and the kinds that may be cast to it. */
+const ANY_SOURCE: readonly Kind[] = ['int', 'num', 'text', 'time', 'interval', 'bool', 'unknown', 'null'];
+const INT_CAST: [Kind, readonly Kind[]] = ['int', ['int', 'num', 'text', 'bool', 'unknown', 'null']];
+const TIME_CAST: [Kind, readonly Kind[]] = ['time', ['time', 'text', 'unknown', 'null']];
+const CASTS = new Map<string, [Kind, readonly Kind[]]>([
+  ['int2', INT_CAST],
+  ['int4', INT_CAST],
+  ['int8', INT_CAST],
+  // Never from text or unknown: that is how a number of 100,000 digits is written.
+  ['numeric', ['num', ['int', 'num', 'null']]],
+  ['text', ['text', ANY_SOURCE]],
+  ['bool', ['bool', ['bool', 'int', 'text', 'unknown', 'null']]],
+  ['date', TIME_CAST],
+  ['timestamp', TIME_CAST],
+  ['timestamptz', TIME_CAST],
+  ['interval', ['interval', ['interval', 'unknown', 'null']]],
 ]);
 
 type Node = Record<string, unknown>;
 
-/** A relation that column references can see: its name and one weight per column. */
 interface Range {
-  readonly name: string;
-  readonly columns: readonly number[];
-}
-
-interface Env {
-  /** CTE name to column weights. */
-  readonly ctes: ReadonlyMap<string, readonly number[]>;
-  /** Visible here, outer queries included. */
-  readonly ranges: readonly Range[];
+  readonly table: string;
+  readonly aliased: boolean;
+  readonly columns: ReadonlyMap<string, Kind>;
 }
 
 interface Walk {
+  /** The tables of the FROM clause by the name that refers to them. */
+  readonly ranges: Map<string, Range>;
   readonly params: Set<number>;
-  /** Names of tables, aliases and CTEs, and the column names written without a qualifier. */
-  readonly rangeNames: Set<string>;
-  readonly bareColumns: Set<string>;
   nodes: number;
-  fromItems: number;
-  ctes: number;
-  selects: number;
-  /** Sum of the expanded sizes of all expressions so far. */
-  weight: number;
+  products: number;
+  sums: number;
+  likes: number;
+  calls: number;
+  aggregates: number;
+}
+
+interface Context {
+  readonly walk: Walk;
+  readonly depth: number;
+  /** Inside an operand of IN or BETWEEN. */
+  readonly inRange: boolean;
+  /** A result column, GROUP BY or ORDER BY entry of a statement with ORDER BY: rows being sorted hold it. */
+  readonly sorted: boolean;
 }
 
 function refuse(): never {
@@ -161,88 +190,118 @@ function oneOf(value: unknown, ...allowed: (string | undefined)[]): void {
   must(allowed.includes(value as string | undefined));
 }
 
-function enter(walk: Walk, depth: number): number {
-  walk.nodes += 1;
-  must(walk.nodes <= MAX_NODES && depth < MAX_DEPTH);
-  return depth + 1;
+/** A value that is not computed from a row: a literal or parameter, at most one cast around it. */
+function isSimpleValue(value: unknown): boolean {
+  let [type, body] = tagged(value);
+  if (type === 'TypeCast') [type, body] = tagged(object(body).arg);
+  return type === 'A_Const' || type === 'ParamRef';
 }
 
-const bounded = (weight: number): number => {
-  must(weight <= MAX_WEIGHT);
-  return weight;
-};
-const sum = (weights: readonly number[]): number => weights.reduce((total, weight) => total + weight, 0);
-
-/** The heaviest column in sight: what any reference here may stand for. */
-function heaviest(ranges: readonly Range[]): number {
-  let most = 1;
-  for (const { columns } of ranges) for (const weight of columns) most = Math.max(most, weight);
-  return most;
+/** The kind of a value that is one of several, such as a coalesce argument or a CASE result. */
+function unify(kinds: readonly Kind[]): Kind {
+  const known = kinds.filter((kind) => kind !== 'null');
+  if (known.length === 0) return 'null';
+  // PostgreSQL resolves a list of nothing but untyped values as text.
+  if (known.every((kind) => kind === 'unknown')) return 'text';
+  if (known.every((kind) => kind === 'int' || kind === 'num')) return known.includes('num') ? 'num' : 'int';
+  if (known.every((kind) => kind === 'text' || kind === 'unknown')) return 'text';
+  // Anything else, above all an untyped value beside a number, would coerce it.
+  must(known.every((kind) => kind === known[0]));
+  return known[0]!;
 }
 
-function expressions(value: unknown, env: Env, walk: Walk, depth: number): number[] {
-  return list(value).map((item) => expression(item, env, walk, depth));
+const isNumber = (kind: Kind): boolean => kind === 'int' || kind === 'num' || kind === 'null';
+
+/**
+ * The value the parser produced for a numeric literal that is not a 32-bit integer: plain
+ * decimal, no exponent, digit separator or base prefix. The source text is never read again:
+ * a second lexer would disagree with the parser about signs and comments. Hexadecimal and
+ * separator forms that fit 32 bits arrive as plain integers, which is harmless.
+ */
+const PLAIN_DECIMAL = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+function constant(body: unknown): Kind {
+  const node = fields(body, ['ival', 'fval', 'sval', 'boolval', 'isnull', 'location']);
+  flag(node.isnull);
+  if (node.isnull) return 'null';
+  if (node.boolval !== undefined) {
+    fields(node.boolval, ['boolval']);
+    return 'bool';
+  }
+  if (node.sval !== undefined) {
+    must(text(fields(node.sval, ['sval']).sval ?? '').length <= MAX_STRING_CHARS);
+    return 'unknown';
+  }
+  if (node.ival !== undefined) {
+    fields(node.ival, ['ival']);
+    return 'int';
+  }
+  const value = text(fields(node.fval, ['fval']).fval);
+  must(PLAIN_DECIMAL.test(value) && value.replace(/\D/g, '').length <= MAX_NUMBER_DIGITS);
+  return 'num';
 }
 
-/** Absent is fine; present must be a valid expression. */
-function optional(value: unknown, env: Env, walk: Walk, depth: number): number {
-  return value === undefined ? 0 : expression(value, env, walk, depth);
+interface Reference {
+  readonly parts: string[];
+  /** It ends in `*`, which is not in the parts. */
+  readonly star: boolean;
 }
 
-/** Checks a node and returns the size of the tree it can expand to. */
-type Check = (body: unknown, env: Env, walk: Walk, depth: number) => number;
-
-/** The names of a column reference. `star` means it ends in `*`, which is not in the names. */
-function columnParts(body: unknown): { names: string[]; star: boolean } {
-  const parts = list(fields(body, ['fields', 'location']).fields);
-  must(parts.length >= 1 && parts.length <= 3);
-  const last = tagged(parts.at(-1));
+function reference(body: unknown): Reference {
+  const items = list(fields(body, ['fields', 'location']).fields);
+  must(items.length >= 1 && items.length <= 3);
+  const last = tagged(items.at(-1));
   const star = last[0] === 'A_Star';
   if (star) fields(last[1], []);
-  const qualified = names(star ? parts.slice(0, -1) : parts);
-  if (qualified.length === 3) must(qualified[0] === TABLE_SCHEMA);
-  if (parts.length === 3) must(TABLES.includes(text(qualified[1])));
-  if (!star && parts.length > 1) must(COLUMNS.has(qualified.at(-1)!));
-  return { names: qualified, star };
+  return { parts: names(star ? items.slice(0, -1) : items), star };
 }
 
-function columnRef(body: unknown, env: Env, walk: Walk): number {
-  const { names: parts, star } = columnParts(body);
-  // Outside a select list `t.*` is the whole row as one value, and rows nested in rows
-  // grow exponentially.
+/** The table a qualifier names: `alias`, `table`, or `analytics.table` when not aliased. */
+function rangeOf(qualifier: readonly string[], walk: Walk): Range {
+  const range = walk.ranges.get(qualifier.at(-1)!);
+  must(range !== undefined);
+  if (qualifier.length === 2) must(qualifier[0] === TABLE_SCHEMA && !range.aliased);
+  return range;
+}
+
+/**
+ * A column must be a real column of a table in FROM. That leaves no way to name a whole row,
+ * a system column, or a function in `row.function` form.
+ */
+function column({ parts, star }: Reference, walk: Walk): Kind {
   must(!star);
-  must(!SYSTEM_COLUMNS.has(parts.at(-1)!));
-  if (parts.length === 1) walk.bareColumns.add(parts[0]!);
-  return heaviest(env.ranges);
+  const name = parts.at(-1)!;
+  if (parts.length > 1) {
+    const kind = rangeOf(parts.slice(0, -1), walk).columns.get(name);
+    must(kind !== undefined);
+    return kind;
+  }
+  const kinds = [...walk.ranges.values()].flatMap((range) => range.columns.get(name) ?? []);
+  must(kinds.length > 0 && kinds.every((kind) => kind === kinds[0]));
+  return kinds[0]!;
 }
 
-/** The columns a select list `*` stands for. */
-function starColumns(parts: readonly string[], own: readonly number[], env: Env): readonly number[] {
-  if (parts.length === 0) return own;
-  const matches = env.ranges.filter((range) => range.name === parts.at(-1));
-  must(matches.length > 0);
-  return matches.reduce<readonly number[]>(
-    (most, range) => (range.columns.length > most.length ? range.columns : most),
-    [],
-  );
-}
+type Check = (body: unknown, context: Context) => Kind;
 
-function constant(body: unknown): number {
-  const node = fields(body, ['ival', 'fval', 'sval', 'boolval', 'isnull', 'location']);
-  if (node.ival !== undefined) fields(node.ival, ['ival']);
-  if (node.fval !== undefined) fields(node.fval, ['fval']);
-  if (node.sval !== undefined) fields(node.sval, ['sval']);
-  if (node.boolval !== undefined) fields(node.boolval, ['boolval']);
-  flag(node.isnull);
-  return 1;
-}
-
-const isIntegerConstant = (value: unknown): boolean => {
+function expression(value: unknown, context: Context): Kind {
   const [type, body] = tagged(value);
-  return type === 'A_Const' && object(body).ival !== undefined;
-};
+  const check = EXPRESSIONS.get(type);
+  must(check);
+  const { walk } = context;
+  walk.nodes += 1;
+  must(walk.nodes <= MAX_NODES && context.depth < MAX_DEPTH);
+  return check(body, { ...context, depth: context.depth + 1 });
+}
 
-const typeCast: Check = (body, env, walk, depth) => {
+const expressions = (value: unknown, context: Context): Kind[] =>
+  list(value).map((item) => expression(item, context));
+
+function countScalarCall(walk: Walk): void {
+  walk.calls += 1;
+  must(walk.calls <= MAX_SCALAR_CALLS);
+}
+
+const typeCast: Check = (body, context) => {
   const node = fields(body, ['arg', 'typeName', 'location']);
   const type = fields(node.typeName, ['names', 'typemod', 'location']);
   must(type.typemod === -1);
@@ -250,366 +309,365 @@ const typeCast: Check = (body, env, walk, depth) => {
   if (parts.length === 2) must(parts[0] === 'pg_catalog');
   else must(parts.length === 1);
   // Also refuses every reg* type, which would look objects up in the catalog.
-  must(TYPES.has(parts.at(-1)!));
-  return 1 + expression(node.arg, env, walk, depth);
+  const target = CASTS.get(parts.at(-1)!);
+  must(target !== undefined);
+  const [kind, sources] = target;
+  const source = expression(node.arg, context);
+  must(sources.includes(source));
+  // Reading a text value as another type copies it. Columns are never `unknown`, and a
+  // literal or parameter is short.
+  if (kind === 'text' || source === 'text') countScalarCall(context.walk);
+  return kind;
 };
 
-const funcCall: Check = (body, env, walk, depth) => {
+const funcCall: Check = (body, context) => {
   const node = fields(body, [
-    'funcname', 'args', 'agg_star', 'agg_distinct', 'agg_filter', 'agg_order', 'funcformat', 'location',
+    'funcname', 'args', 'agg_star', 'agg_distinct', 'agg_filter', 'funcformat', 'location',
   ]);
   const parts = names(node.funcname);
-  let name: string;
-  if (parts.length === 1) {
-    oneOf(node.funcformat, 'COERCE_EXPLICIT_CALL');
-    name = parts[0]!;
-    must(AGGREGATES.has(name) || SCALARS.has(name));
-  } else {
-    must(parts.length === 2 && parts[0] === 'pg_catalog');
-    oneOf(node.funcformat, 'COERCE_SQL_SYNTAX');
-    name = parts[1]!;
-    must(SYNTAX_FUNCTIONS.has(name));
-  }
-  // substring is also a regular expression match, unless its arguments after the first are
-  // positions. Only integer literals prove that before the server resolves the types.
-  if (name === 'substring') {
-    const args = list(node.args);
-    must(args.length >= 2 && args.length <= 3 && args.slice(1).every(isIntegerConstant));
-  }
+  must(parts.length === 1);
+  // Refuses the forms the parser builds from SQL syntax, such as TRIM and LIKE ... ESCAPE.
+  oneOf(node.funcformat, 'COERCE_EXPLICIT_CALL');
+  const name = parts[0]!;
   flag(node.agg_star);
   flag(node.agg_distinct);
-  if (node.agg_star !== undefined) must(name === 'count');
-  if (node.agg_distinct !== undefined || node.agg_filter !== undefined || node.agg_order !== undefined) {
-    must(AGGREGATES.has(name));
+  if (node.agg_star !== undefined) must(name === 'count' && node.args === undefined);
+  const args = node.args === undefined ? [] : list(node.args);
+
+  if (AGGREGATES.has(name)) {
+    context.walk.aggregates += 1;
+    must(context.walk.aggregates <= MAX_AGGREGATE_CALLS);
+    must(args.length === (node.agg_star ? 0 : 1));
+    if (node.agg_filter !== undefined) expression(node.agg_filter, context);
+    const kinds = expressions(args, context);
+    if (name === 'count') return 'int';
+    const kind = kinds[0]!;
+    if (name === 'sum' || name === 'avg') {
+      must(kind === 'int' || kind === 'num');
+      return 'num';
+    }
+    // Not text: a hash aggregate checks work_mem only when it creates a group, and a text
+    // minimum or maximum grows afterwards, to the number of groups times the cell size.
+    must(kind === 'int' || kind === 'num' || kind === 'time');
+    return kind;
   }
-  let weight = 1;
-  if (node.args !== undefined) weight += sum(expressions(node.args, env, walk, depth));
-  weight += optional(node.agg_filter, env, walk, depth);
-  if (node.agg_order !== undefined) weight += sum(sortClause(node.agg_order, env, walk, depth));
-  return weight;
+
+  must(node.agg_distinct === undefined && node.agg_filter === undefined);
+  countScalarCall(context.walk);
+  if (name === 'date_trunc') {
+    must(args.length === 2);
+    const [type, unit] = tagged(args[0]);
+    must(type === 'A_Const');
+    must(DATE_UNITS.has(text(object(object(unit).sval).sval)));
+    const kinds = expressions(args, context);
+    must(kinds[1] === 'time');
+    return 'time';
+  }
+  must(name === 'lower' || name === 'upper' || name === 'length');
+  // Under the outer LIMIT, ORDER BY can keep its top rows in memory without regard to
+  // work_mem, and these build a new copy of a cell for every row held. A stored value is held
+  // as a short pointer. A GROUP BY expression reaches the sort even when it is not selected.
+  must(name === 'length' || !context.sorted);
+  must(args.length === 1);
+  const kind = expression(args[0], context);
+  must(kind === 'text' || kind === 'unknown' || kind === 'null');
+  return name === 'length' ? 'int' : 'text';
 };
 
-const aExpr: Check = (body, env, walk, depth) => {
+function arithmetic(operator: string, left: Kind, right: Kind, walk: Walk): Kind {
+  if (operator === '+' || operator === '-') {
+    walk.sums += 1;
+    must(walk.sums <= MAX_SUM_OPERATORS);
+    if (left === 'time') {
+      if (right === 'interval' || right === 'int') return 'time';
+      // A difference of two points in time. Calling it an interval keeps it out of * and /.
+      must(operator === '-' && right === 'time');
+      return 'interval';
+    }
+  } else {
+    must(operator === '*' || operator === '/' || operator === '%');
+    walk.products += 1;
+    must(walk.products <= MAX_PRODUCT_OPERATORS);
+  }
+  must(isNumber(left) && isNumber(right));
+  // With no typed operand PostgreSQL picks double precision, as for -NULL.
+  must(left !== 'null' || right !== 'null');
+  return left === 'num' || right === 'num' ? 'num' : 'int';
+}
+
+/** `x [NOT] IN (...)` and `x [NOT] BETWEEN a AND b`. */
+function membership(node: Node, isList: boolean, context: Context): Kind {
+  // BETWEEN copies its left operand, so nested ones double it at every level.
+  must(!context.inRange);
+  const inside = { ...context, inRange: true };
+  const [type, body] = tagged(node.rexpr);
+  must(type === 'List');
+  const items = list(fields(body, ['items']).items);
+  if (isList) {
+    must(items.length <= MAX_IN_ITEMS);
+    // An item computed from a row would repeat the left operand for each such item.
+    must(items.every(isSimpleValue));
+  } else {
+    must(items.length === 2);
+  }
+  expression(node.lexpr, inside);
+  expressions(items, inside);
+  return 'bool';
+}
+
+function like(node: Node, context: Context): Kind {
+  const { walk } = context;
+  walk.likes += 1;
+  must(!context.inRange && walk.likes <= MAX_LIKE_OPERATORS);
+  // A literal, so that its length is known here. A parameter's value is not.
+  const [type, pattern] = tagged(node.rexpr);
+  must(type === 'A_Const');
+  must(text(object(object(pattern).sval).sval ?? '').length <= MAX_LIKE_PATTERN_CHARS);
+  const left = expression(node.lexpr, context);
+  must(left === 'text' || left === 'unknown');
+  expression(node.rexpr, context);
+  return 'bool';
+}
+
+const aExpr: Check = (body, context) => {
   const node = fields(body, ['kind', 'name', 'lexpr', 'rexpr', 'location']);
-  const kind = text(node.kind);
-  const operators = OPERATORS.get(kind);
   const name = names(node.name);
-  must(operators !== undefined && name.length === 1 && operators.has(name[0]!));
-  // Only + and - may stand in front of a single operand.
-  if (node.lexpr === undefined) {
-    must(kind === 'AEXPR_OP' && (name[0] === '+' || name[0] === '-'));
-    return 1 + expression(node.rexpr, env, walk, depth);
+  must(name.length === 1);
+  const operator = name[0]!;
+  switch (node.kind) {
+    case 'AEXPR_OP': {
+      if (node.lexpr === undefined) {
+        must(operator === '+' || operator === '-');
+        const operand = expression(node.rexpr, context);
+        return arithmetic(operator, operand, operand, context.walk);
+      }
+      const left = expression(node.lexpr, context);
+      const right = expression(node.rexpr, context);
+      return COMPARISONS.has(operator) ? 'bool' : arithmetic(operator, left, right, context.walk);
+    }
+    case 'AEXPR_NULLIF': {
+      must(operator === '=');
+      return unify([expression(node.lexpr, context), expression(node.rexpr, context)]);
+    }
+    case 'AEXPR_IN':
+      must(operator === '=' || operator === '<>');
+      return membership(node, true, context);
+    case 'AEXPR_BETWEEN':
+    case 'AEXPR_NOT_BETWEEN':
+      must(operator === 'BETWEEN' || operator === 'NOT BETWEEN');
+      return membership(node, false, context);
+    case 'AEXPR_LIKE':
+      must(operator === '~~' || operator === '!~~');
+      return like(node, context);
+    case 'AEXPR_ILIKE':
+      must(operator === '~~*' || operator === '!~~*');
+      return like(node, context);
+    default:
+      return refuse();
   }
-  const left = expression(node.lexpr, env, walk, depth);
-  const right = expression(node.rexpr, env, walk, depth);
-  // The left operand is repeated: once per bound, or once per list item.
-  let copies = 1;
-  if (kind === 'AEXPR_BETWEEN' || kind === 'AEXPR_NOT_BETWEEN') copies = 2;
-  if (kind === 'AEXPR_IN') {
-    const [type, items] = tagged(node.rexpr);
-    must(type === 'List');
-    copies = list(object(items).items).length;
-  }
-  return 1 + copies * left + right;
 };
 
-const subLink: Check = (body, env, walk, depth) => {
-  const node = fields(body, ['subLinkType', 'testexpr', 'operName', 'subselect', 'location']);
-  oneOf(node.subLinkType, 'EXISTS_SUBLINK', 'EXPR_SUBLINK', 'ANY_SUBLINK');
-  if (node.operName !== undefined) {
-    const name = names(node.operName);
-    must(node.subLinkType === 'ANY_SUBLINK' && name.length === 1 && name[0] === '=');
-  }
-  const test = optional(node.testexpr, env, walk, depth);
-  // A column holding a subquery is copied with the whole subquery in it.
-  const before = walk.weight;
-  subquery(node.subselect, env, walk, depth);
-  return 1 + test + (walk.weight - before);
-};
-
+/** Every expression node that is accepted. There is no subquery, row or array among them. */
 const EXPRESSIONS = new Map<string, Check>([
-  ['ColumnRef', (body, env, walk) => columnRef(body, env, walk)],
+  ['ColumnRef', (body, { walk }) => column(reference(body), walk)],
   ['A_Const', (body) => constant(body)],
   [
     'ParamRef',
-    (body, _env, walk) => {
+    (body, { walk }) => {
       const { number } = fields(body, ['number', 'location']);
       must(typeof number === 'number' && Number.isInteger(number) && number >= 1);
       walk.params.add(number);
-      return 1;
+      return 'unknown';
     },
   ],
   ['TypeCast', typeCast],
   ['FuncCall', funcCall],
   ['A_Expr', aExpr],
-  ['SubLink', subLink],
-  [
-    'List',
-    (body, env, walk, depth) => 1 + sum(expressions(fields(body, ['items']).items, env, walk, depth)),
-  ],
   [
     'BoolExpr',
-    (body, env, walk, depth) => {
+    (body, context) => {
       const node = fields(body, ['boolop', 'args', 'location']);
       oneOf(node.boolop, 'AND_EXPR', 'OR_EXPR', 'NOT_EXPR');
-      return 1 + sum(expressions(node.args, env, walk, depth));
+      expressions(node.args, context);
+      return 'bool';
     },
   ],
   [
     'NullTest',
-    (body, env, walk, depth) => {
+    (body, context) => {
       const node = fields(body, ['arg', 'nulltesttype', 'location']);
       oneOf(node.nulltesttype, 'IS_NULL', 'IS_NOT_NULL');
-      return 1 + expression(node.arg, env, walk, depth);
-    },
-  ],
-  [
-    'BooleanTest',
-    (body, env, walk, depth) => {
-      const node = fields(body, ['arg', 'booltesttype', 'location']);
-      oneOf(
-        node.booltesttype,
-        'IS_TRUE', 'IS_NOT_TRUE', 'IS_FALSE', 'IS_NOT_FALSE', 'IS_UNKNOWN', 'IS_NOT_UNKNOWN',
-      );
-      return 1 + expression(node.arg, env, walk, depth);
+      expression(node.arg, context);
+      return 'bool';
     },
   ],
   [
     'CoalesceExpr',
-    (body, env, walk, depth) => 1 + sum(expressions(fields(body, ['args', 'location']).args, env, walk, depth)),
-  ],
-  [
-    'MinMaxExpr',
-    (body, env, walk, depth) => {
-      const node = fields(body, ['op', 'args', 'location']);
-      oneOf(node.op, 'IS_GREATEST', 'IS_LEAST');
-      return 1 + sum(expressions(node.args, env, walk, depth));
+    (body, context) => {
+      const args = list(fields(body, ['args', 'location']).args);
+      must(args.length <= MAX_ARGS);
+      return unify(expressions(args, context));
     },
   ],
   [
     'CaseExpr',
-    (body, env, walk, depth) => {
-      const node = fields(body, ['arg', 'args', 'defresult', 'location']);
-      let weight = 1 + optional(node.arg, env, walk, depth);
-      for (const item of list(node.args)) {
+    (body, context) => {
+      // Only the searched form: `arg`, the operand of `CASE x WHEN`, is not an allowed field.
+      const node = fields(body, ['args', 'defresult', 'location']);
+      const branches = list(node.args);
+      must(branches.length <= MAX_ARGS);
+      const results = branches.map((item) => {
         const [type, when] = tagged(item);
         must(type === 'CaseWhen');
         const branch = fields(when, ['expr', 'result', 'location']);
-        weight += expression(branch.expr, env, walk, depth) + expression(branch.result, env, walk, depth);
-      }
-      return weight + optional(node.defresult, env, walk, depth);
+        expression(branch.expr, context);
+        return expression(branch.result, context);
+      });
+      if (node.defresult !== undefined) results.push(expression(node.defresult, context));
+      return unify(results);
     },
   ],
 ]);
 
-function expression(value: unknown, env: Env, walk: Walk, depth: number): number {
+/** Adds one allowlisted table to the FROM clause. No table and no name may appear twice. */
+function addTable(value: unknown, walk: Walk): string {
   const [type, body] = tagged(value);
-  const check = EXPRESSIONS.get(type);
-  must(check);
-  return bounded(check(body, env, walk, enter(walk, depth)));
-}
-
-/** `outputs` are select list names that a bare ORDER BY entry means before any column. */
-function sortClause(
-  value: unknown,
-  env: Env,
-  walk: Walk,
-  depth: number,
-  outputs: ReadonlySet<string> = new Set(),
-): number[] {
-  return list(value).map((item) => {
-    const [type, body] = tagged(item);
-    must(type === 'SortBy');
-    const node = fields(body, ['node', 'sortby_dir', 'sortby_nulls', 'location']);
-    oneOf(node.sortby_dir, 'SORTBY_DEFAULT', 'SORTBY_ASC', 'SORTBY_DESC');
-    oneOf(node.sortby_nulls, 'SORTBY_NULLS_DEFAULT', 'SORTBY_NULLS_FIRST', 'SORTBY_NULLS_LAST');
-    const [sorted, ref] = tagged(node.node);
-    if (sorted === 'ColumnRef') {
-      const { names: parts, star } = columnParts(ref);
-      // An output column, such as `AS xmin`, not the system column of that name.
-      if (!star && parts.length === 1 && outputs.has(parts[0]!)) return heaviest(env.ranges);
-    }
-    return expression(node.node, env, walk, depth);
-  });
-}
-
-function alias(value: unknown, walk: Walk): string {
-  const node = fields(value, ['aliasname', 'colnames']);
-  const name = text(node.aliasname);
-  walk.rangeNames.add(name);
-  if (node.colnames !== undefined) names(node.colnames);
+  must(type === 'RangeVar');
+  const node = fields(body, ['schemaname', 'relname', 'inh', 'relpersistence', 'alias', 'location']);
+  oneOf(node.schemaname, undefined, TABLE_SCHEMA);
+  oneOf(node.relpersistence, 'p');
+  flag(node.inh);
+  const relname = text(node.relname);
+  const columns = TABLE_KINDS.get(relname);
+  must(columns !== undefined);
+  const aliased = node.alias !== undefined;
+  // Column alias lists are refused: `colnames` is not an allowed field.
+  const name = aliased ? text(fields(node.alias, ['aliasname']).aliasname) : relname;
+  must(name === relname || !TABLES.includes(name));
+  for (const [other, range] of walk.ranges) must(other !== name && range.table !== relname);
+  walk.ranges.set(name, { table: relname, aliased, columns });
   return name;
 }
 
-/** Counts an expression that stands on its own towards the size of the whole tree. */
-function keep(walk: Walk, weight: number): void {
-  walk.weight = bounded(walk.weight + weight);
-}
-
-interface FromItem {
-  /** What an unqualified `*` expands to. */
-  readonly columns: readonly number[];
-  /** What references can name. */
-  readonly ranges: readonly Range[];
-}
-
-/** A relation is an allowlisted table or, when unqualified, a CTE that is in scope here. */
-function rangeVar(body: unknown, env: Env, walk: Walk): FromItem {
-  const node = fields(body, ['schemaname', 'relname', 'inh', 'relpersistence', 'alias', 'location']);
-  const name = text(node.relname);
-  flag(node.inh);
-  oneOf(node.relpersistence, 'p');
-  walk.rangeNames.add(name);
-  const refname = node.alias === undefined ? name : alias(node.alias, walk);
-  let columns = node.schemaname === undefined ? env.ctes.get(name) : undefined;
-  if (columns === undefined) {
-    oneOf(node.schemaname, undefined, TABLE_SCHEMA);
-    const table = TABLE_COLUMNS.get(name);
-    must(table);
-    columns = table.map(() => 1);
-  }
-  return { columns, ranges: [{ name: refname, columns }] };
-}
-
-function fromItem(value: unknown, env: Env, walk: Walk, depth: number): FromItem {
+/** The top-level AND operands of an expression. */
+function conjuncts(value: unknown): unknown[] {
   const [type, body] = tagged(value);
-  const inner = enter(walk, depth);
-  if (type === 'JoinExpr') {
-    const node = fields(body, ['jointype', 'larg', 'rarg', 'usingClause', 'quals', 'alias']);
-    oneOf(node.jointype, 'JOIN_INNER', 'JOIN_LEFT', 'JOIN_RIGHT', 'JOIN_FULL');
-    const left = fromItem(node.larg, env, walk, inner);
-    // The right side may be LATERAL and refer to the left one.
-    const right = fromItem(node.rarg, { ...env, ranges: [...env.ranges, ...left.ranges] }, walk, inner);
-    const columns = [...left.columns, ...right.columns];
-    let ranges = [...left.ranges, ...right.ranges];
-    if (node.usingClause !== undefined) {
-      for (const name of names(node.usingClause)) must(!SYSTEM_COLUMNS.has(name));
-      // A merged column of an outer join is an expression over both sides.
-      ranges.push({ name: '', columns: [bounded(heaviest(left.ranges) + heaviest(right.ranges))] });
-    }
-    if (node.alias !== undefined) ranges = [...ranges, { name: alias(node.alias, walk), columns }];
-    keep(walk, optional(node.quals, { ...env, ranges: [...env.ranges, ...ranges] }, walk, inner));
-    return { columns, ranges };
-  }
-
-  walk.fromItems += 1;
-  must(walk.fromItems <= MAX_FROM_ITEMS);
-  if (type === 'RangeVar') return rangeVar(body, env, walk);
-  must(type === 'RangeSubselect');
-  const node = fields(body, ['lateral', 'subquery', 'alias']);
-  flag(node.lateral);
-  const name = node.alias === undefined ? '' : alias(node.alias, walk);
-  const columns = subquery(node.subquery, env, walk, inner);
-  return { columns, ranges: [{ name, columns }] };
+  if (type !== 'BoolExpr' || object(body).boolop !== 'AND_EXPR') return [value];
+  return list(object(body).args).flatMap(conjuncts);
 }
 
-function subquery(value: unknown, env: Env, walk: Walk, depth: number): number[] {
+/** Whether this is `a.x = b.y` with one side naming the joined table and the other an earlier one. */
+function joins(value: unknown, joined: string): boolean {
+  const [type, body] = tagged(value);
+  if (type !== 'A_Expr') return false;
+  const node = object(body);
+  if (node.kind !== 'AEXPR_OP' || names(node.name).join() !== '=' || node.lexpr === undefined) return false;
+  const sides = [node.lexpr, node.rexpr].map((side) => {
+    const [sideType, ref] = tagged(side);
+    return sideType === 'ColumnRef' ? reference(ref).parts.at(-2) : undefined;
+  });
+  // The names themselves are resolved when the whole ON clause is checked.
+  return sides.every((name) => name !== undefined) && sides.filter((name) => name === joined).length === 1;
+}
+
+function fromItem(value: unknown, walk: Walk, count: number): void {
+  const [type, body] = tagged(value);
+  if (type !== 'JoinExpr') {
+    addTable(value, walk);
+    return;
+  }
+  must(count < MAX_JOINS);
+  // Absent by design: isNatural, usingClause, join_using_alias, alias.
+  const node = fields(body, ['jointype', 'larg', 'rarg', 'quals']);
+  oneOf(node.jointype, 'JOIN_INNER', 'JOIN_LEFT');
+  fromItem(node.larg, walk, count + 1);
+  const joined = addTable(node.rarg, walk);
+  // CROSS JOIN is an inner join without a condition. Only the tables so far are in scope.
+  must(node.quals !== undefined && conjuncts(node.quals).some((part) => joins(part, joined)));
+  expression(node.quals, { walk, depth: 0, inRange: false, sorted: false });
+}
+
+/** ORDER BY and GROUP BY entries. A bare output name is allowed where PostgreSQL reads it so. */
+function entry(value: unknown, outputs: ReadonlySet<string>, context: Context): void {
+  const [type, body] = tagged(value);
+  if (type === 'ColumnRef') {
+    const { parts, star } = reference(body);
+    if (!star && parts.length === 1 && outputs.has(parts[0]!)) return;
+  }
+  expression(value, context);
+}
+
+function select(value: unknown, walk: Walk): void {
   const [type, body] = tagged(value);
   must(type === 'SelectStmt');
-  return selectStmt(body, env, walk, depth);
-}
-
-/**
- * Returns what the statement body sees. Without RECURSIVE, a CTE body sees only the CTEs
- * before it: its own name there means the real relation, and is checked as one.
- */
-function withClause(value: unknown, outer: Env, walk: Walk, depth: number): Env {
-  // `recursive` is not an allowed field, so WITH RECURSIVE is refused.
-  const node = fields(value, ['ctes', 'location']);
-  let env = outer;
-  for (const item of list(node.ctes)) {
-    walk.ctes += 1;
-    must(walk.ctes <= MAX_CTES);
-    const [type, body] = tagged(item);
-    must(type === 'CommonTableExpr');
-    const cte = fields(body, ['ctename', 'aliascolnames', 'ctematerialized', 'ctequery', 'location']);
-    const name = text(cte.ctename);
-    walk.rangeNames.add(name);
-    if (cte.aliascolnames !== undefined) names(cte.aliascolnames);
-    // NOT MATERIALIZED (CTEMaterializeNever) would copy the CTE into every reference.
-    oneOf(cte.ctematerialized, 'CTEMaterializeDefault', 'CTEMaterializeAlways');
-    const columns = subquery(cte.ctequery, env, walk, depth);
-    env = { ...env, ctes: new Map([...env.ctes, [name, columns]]) };
-  }
-  return env;
-}
-
-/** Checks a SELECT and returns one weight per result column. */
-function selectStmt(value: unknown, outer: Env, walk: Walk, depth: number): number[] {
-  const inner = enter(walk, depth);
-  walk.selects += 1;
-  must(walk.selects <= MAX_SELECTS);
-  // Absent by design: intoClause, lockingClause, valuesLists, windowClause.
-  const node = fields(value, [
+  // Absent by design: withClause, larg, rarg, valuesLists, intoClause, lockingClause,
+  // windowClause, groupDistinct.
+  const node = fields(body, [
     'distinctClause', 'targetList', 'fromClause', 'whereClause', 'groupClause', 'havingClause',
-    'sortClause', 'limitOffset', 'limitCount', 'limitOption', 'withClause', 'op', 'all', 'larg', 'rarg',
+    'sortClause', 'limitOffset', 'limitCount', 'limitOption', 'op',
   ]);
-  const scoped = node.withClause === undefined ? outer : withClause(node.withClause, outer, walk, inner);
+  must(node.op === 'SETOP_NONE');
   oneOf(node.limitOption, 'LIMIT_OPTION_DEFAULT', 'LIMIT_OPTION_COUNT');
-  flag(node.all);
+  const context: Context = { walk, depth: 0, inRange: false, sorted: false };
+  const output: Context = { ...context, sorted: node.sortClause !== undefined };
 
-  let output: number[] = [];
-  let env = scoped;
-  if (node.op === 'SETOP_NONE') {
-    must(node.larg === undefined && node.rarg === undefined);
-    const own: number[] = [];
-    if (node.fromClause !== undefined) {
-      for (const item of list(node.fromClause)) {
-        const from = fromItem(item, env, walk, inner);
-        own.push(...from.columns);
-        env = { ...env, ranges: [...env.ranges, ...from.ranges] };
-      }
-    }
-    if (node.targetList !== undefined) {
-      for (const item of list(node.targetList)) {
-        const [type, body] = tagged(item);
-        must(type === 'ResTarget');
-        const target = fields(body, ['name', 'val', 'location']);
-        if (target.name !== undefined) text(target.name);
-        const [valueType, ref] = tagged(target.val);
-        const star = valueType === 'ColumnRef' ? columnParts(ref) : undefined;
-        if (star?.star) {
-          const columns = starColumns(star.names, own, env);
-          output.push(...columns);
-          keep(walk, sum(columns));
-        } else {
-          const weight = expression(target.val, env, walk, inner);
-          output.push(weight);
-          keep(walk, weight);
-        }
-        must(output.length <= MAX_COLUMNS);
-      }
-    }
-  } else {
-    oneOf(node.op, 'SETOP_UNION', 'SETOP_INTERSECT', 'SETOP_EXCEPT');
-    const left = selectStmt(node.larg, scoped, walk, inner);
-    const right = selectStmt(node.rarg, scoped, walk, inner);
-    output = left.map((weight, index) => Math.max(weight, right[index] ?? 1));
-    // ORDER BY and LIMIT of a set operation see its result columns.
-    env = { ...scoped, ranges: [...scoped.ranges, { name: '', columns: output }] };
+  if (node.fromClause !== undefined) {
+    // A second entry is a comma join.
+    const from = list(node.fromClause);
+    must(from.length === 1);
+    fromItem(from[0], walk, 0);
   }
 
+  const outputs = new Set<string>();
+  let columns = 0;
+  for (const item of list(node.targetList)) {
+    const [itemType, target] = tagged(item);
+    must(itemType === 'ResTarget');
+    const { name, val } = fields(target, ['name', 'val', 'location']);
+    if (name !== undefined) outputs.add(text(name));
+    const [valueType, ref] = tagged(val);
+    const star = valueType === 'ColumnRef' ? reference(ref) : undefined;
+    if (star?.star) {
+      const ranges = star.parts.length === 0 ? [...walk.ranges.values()] : [rangeOf(star.parts, walk)];
+      must(ranges.length > 0);
+      for (const range of ranges) columns += range.columns.size;
+    } else {
+      expression(val, output);
+      columns += 1;
+    }
+    must(columns <= MAX_COLUMNS);
+  }
+
+  // Plain DISTINCT is a single empty node; DISTINCT ON holds expressions.
   if (node.distinctClause !== undefined) {
-    for (const item of list(node.distinctClause)) {
-      // Plain DISTINCT is a single empty node; DISTINCT ON holds expressions.
-      if (Object.keys(object(item)).length > 0) keep(walk, expression(item, env, walk, inner));
+    const items = list(node.distinctClause);
+    must(items.length === 1 && Object.keys(object(items[0])).length === 0);
+  }
+  if (node.whereClause !== undefined) expression(node.whereClause, context);
+  if (node.havingClause !== undefined) expression(node.havingClause, context);
+  if (node.groupClause !== undefined) {
+    const items = list(node.groupClause);
+    must(items.length <= MAX_COLUMNS);
+    const named = new Set([...outputs].filter((name) => !SYSTEM_COLUMNS.has(name)));
+    for (const item of items) entry(item, named, output);
+  }
+  if (node.sortClause !== undefined) {
+    const items = list(node.sortClause);
+    must(items.length <= MAX_COLUMNS);
+    for (const item of items) {
+      const [itemType, sort] = tagged(item);
+      must(itemType === 'SortBy');
+      const by = fields(sort, ['node', 'sortby_dir', 'sortby_nulls', 'location']);
+      oneOf(by.sortby_dir, 'SORTBY_DEFAULT', 'SORTBY_ASC', 'SORTBY_DESC');
+      oneOf(by.sortby_nulls, 'SORTBY_NULLS_DEFAULT', 'SORTBY_NULLS_FIRST', 'SORTBY_NULLS_LAST');
+      entry(by.node, outputs, output);
     }
   }
-  keep(walk, optional(node.whereClause, env, walk, inner));
-  if (node.groupClause !== undefined) keep(walk, sum(expressions(node.groupClause, env, walk, inner)));
-  keep(walk, optional(node.havingClause, env, walk, inner));
-  if (node.sortClause !== undefined) {
-    const aliases = new Set(
-      list(node.targetList ?? []).flatMap((item) => {
-        const { name } = object(tagged(item)[1]);
-        return typeof name === 'string' ? [name] : [];
-      }),
-    );
-    keep(walk, sum(sortClause(node.sortClause, env, walk, inner, aliases)));
+  for (const limit of [node.limitOffset, node.limitCount]) {
+    if (limit === undefined) continue;
+    must(isSimpleValue(limit));
+    expression(limit, context);
   }
-  keep(walk, optional(node.limitOffset, env, walk, inner));
-  keep(walk, optional(node.limitCount, env, walk, inner));
-  return output;
 }
 
 /**
@@ -627,18 +685,16 @@ export async function guardSql(sql: string, paramCount: number, cap: number): Pr
     must(statements.length === 1);
     const raw = fields(statements[0], ['stmt', 'stmt_location', 'stmt_len']);
     const walk: Walk = {
+      ranges: new Map(),
       params: new Set(),
-      rangeNames: new Set(),
-      bareColumns: new Set(),
       nodes: 0,
-      fromItems: 0,
-      ctes: 0,
-      selects: 0,
-      weight: 0,
+      products: 0,
+      sums: 0,
+      likes: 0,
+      calls: 0,
+      aggregates: 0,
     };
-    subquery(raw.stmt, { ctes: new Map(), ranges: [] }, walk, 0);
-    // A bare name that is also a table or alias would mean its whole row.
-    for (const name of walk.bareColumns) must(!walk.rangeNames.has(name));
+    select(raw.stmt, walk);
 
     // Exactly $1..$N, matching the number of values.
     must(walk.params.size === paramCount);

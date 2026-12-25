@@ -5,7 +5,7 @@ import { loadConfig } from '../../src/config/env.js';
 import { createPools, type Pools } from '../../src/db/pools.js';
 import { createLogger } from '../../src/log/logger.js';
 import { buildManifest, canonicalJson } from '../../src/policy/manifest.js';
-import { TABLE_COLUMNS } from '../../src/policy/sqlGuard.js';
+import { TABLE_COLUMNS, TABLE_KINDS } from '../../src/policy/sqlGuard.js';
 import { createHttpHandler } from '../../src/transports/http.js';
 import { call, connect, principal } from './client.js';
 import { gatewayEnv, prepareDatabase } from './gateway.js';
@@ -72,9 +72,11 @@ describe('db_query_readonly', () => {
 
   it.each([
     'SELECT status, count(*) AS n FROM orders GROUP BY status ORDER BY 2 DESC',
-    "SELECT trim(name), extract(year FROM signed_up), substring(name from 1 for 2), position('a' in name) FROM customers",
-    'WITH orders AS (SELECT * FROM orders) SELECT count(*) FROM orders',
-    'SELECT region, sum(revenue_cents) FROM daily_revenue GROUP BY region UNION SELECT region, 0 FROM customers',
+    "SELECT date_trunc('month', ordered_at) AS month, sum(amount_cents) / 100 AS total FROM orders GROUP BY month ORDER BY month",
+    `SELECT c.name, count(o.id), coalesce(sum(o.amount_cents), 0) FROM customers c
+       LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN support_metrics s ON s.customer_id = c.id GROUP BY c.name`,
+    "SELECT lower(name), upper(region), length(notes) FROM customers WHERE name ILIKE '%a%' AND id IN (1, 2, 3)",
+    "SELECT count(*) FILTER (WHERE amount_cents > 0) AS paid, count(DISTINCT customer_id) AS buyers, avg(amount_cents), min(ordered_at), max(length(memo)) FROM orders",
   ])('runs on the server: %s', async (sql) => {
     expect((await rows(sql)).rowCount).toBeGreaterThan(0);
   });
@@ -132,25 +134,37 @@ describe('db_query_readonly', () => {
   });
 
   it('refuses repeated column names instead of dropping a value', async () => {
-    expect(await query('SELECT c.id, o.id FROM customers c, orders o')).toMatchObject({
+    expect(await query('SELECT c.id, o.id FROM customers c JOIN orders o ON o.customer_id = c.id')).toMatchObject({
       text: '{"code":"DUPLICATE_COLUMN_NAME"}',
     });
   });
 
-  it('is cut off by statement_timeout when an allowed query runs too long', { timeout: 20_000 }, async () => {
-    const tables = Array.from({ length: 10 }, (_, n) => `orders o${n}`).join(', ');
+  it('is cut off by statement_timeout when an allowed query runs too long', { timeout: 40_000 }, async () => {
+    // 12,000 orders and 12,000 tickets of one customer: 144 million joined rows.
+    await admin(
+      `INSERT INTO analytics.orders (id, customer_id, status, amount_cents, ordered_at)
+       SELECT g, 1, 'load', 1, now() FROM generate_series(10000, 22000) g;
+       INSERT INTO analytics.support_metrics (id, customer_id, subject, response_minutes, recorded_at)
+       SELECT g, 1, 'load', 1, now() FROM generate_series(10000, 22000) g`,
+    );
     const started = Date.now();
-    expect(await query(`SELECT count(*) FROM ${tables}`)).toMatchObject({ text: '{"code":"QUERY_FAILED"}' });
+    expect(
+      await query(`SELECT count(*) FROM customers c JOIN orders o ON o.customer_id = c.id
+                     JOIN support_metrics s ON s.customer_id = c.id`),
+    ).toMatchObject({ text: '{"code":"QUERY_FAILED"}' });
     expect(Date.now() - started).toBeGreaterThanOrEqual(2900);
     expect(logged).toContainEqual(expect.objectContaining({ data: { code: '57014' } }));
   });
 
   it('cuts off a result that is too large to buffer, and keeps working', async () => {
-    // 64 columns of 131 KB in each of 36 rows: about 300 MB.
-    const columns = Array.from({ length: 64 }, (_, i) => `t AS c${i}`).join(', ');
-    const sql = `SELECT ${columns} FROM (SELECT 1e131071::text AS t FROM orders a, orders b) z`;
+    // 20 copies of a 1 MB cell in each of 3 rows: about 60 MB.
+    await admin(`UPDATE analytics.customers SET notes = repeat('z', 1000000)`);
+    const columns = Array.from({ length: 20 }, (_, i) => `notes AS c${i}`).join(', ');
     const before = process.memoryUsage().rss;
-    expect(await query(sql)).toMatchObject({ isError: true, text: '{"code":"RESULT_TOO_LARGE"}' });
+    expect(await query(`SELECT ${columns} FROM customers`)).toMatchObject({
+      isError: true,
+      text: '{"code":"RESULT_TOO_LARGE"}',
+    });
     expect(process.memoryUsage().rss - before).toBeLessThan(200 * 1024 * 1024);
     expect(logged).toContainEqual(expect.objectContaining({ data: { code: 'RESULT_TOO_LARGE' } }));
     expect((await rows('SELECT 1 AS one')).rows).toEqual([{ one: 1 }]);
@@ -175,10 +189,12 @@ describe('below the guard', () => {
     const settings = await pools.analytics.readOnly((q) =>
       q(`SELECT current_user AS role, current_setting('transaction_read_only') AS ro,
                 current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock,
-                current_setting('search_path') AS path`),
+                current_setting('search_path') AS path, current_setting('work_mem') AS mem,
+                current_setting('max_parallel_workers_per_gather') AS workers,
+                current_setting('temp_file_limit') AS temp`),
     );
     expect(settings.rows).toEqual([
-      { role: 'gatekeeper_ro', ro: 'on', statement: '3s', lock: '1s', path: 'analytics' },
+      { role: 'gatekeeper_ro', ro: 'on', statement: '3s', lock: '1s', path: 'analytics', mem: '4MB', workers: '0', temp: '16MB' },
     ]);
     const run = (sql: string) => sqlstate(pools.analytics.readOnly((q) => q(sql)));
     expect(await run('DELETE FROM analytics.orders')).toBe('25006');
@@ -192,7 +208,7 @@ describe('temp_file_limit', () => {
 
   it('stops a session that spills too much to disk, and cannot be raised by it', { timeout: 20_000 }, async () => {
     const shown = await pools.analytics.readOnly((q) => q("SELECT current_setting('temp_file_limit') AS v"));
-    expect(shown.rows).toEqual([{ v: '64MB' }]);
+    expect(shown.rows).toEqual([{ v: '16MB' }]);
     // About 200 MB to sort.
     expect(await run("SELECT repeat('x', 1000) || g FROM generate_series(1, 200000) g ORDER BY 1")).toBe('53400');
     expect(await run('SET temp_file_limit = -1')).toBe('42501');
@@ -218,11 +234,18 @@ describe('db_list_schema', () => {
     await admin('DROP TABLE analytics.hidden');
   });
 
-  it('lists exactly the columns the guard counts', async () => {
+  it('lists exactly the columns the guard counts, with the kinds it assumes', async () => {
     const { body } = await call(client, 'db_list_schema');
-    const tables = body['tables'] as { name: string; columns: { name: string }[] }[];
+    const tables = body['tables'] as { name: string; columns: { name: string; type: string }[] }[];
     // The guard expands `*` from its own list, so a migration must not outgrow it.
     expect(tables.map((t) => [t.name, t.columns.map((c) => c.name)])).toEqual([...TABLE_COLUMNS]);
+    // A numeric or unbounded type treated as `int` would reopen wide arithmetic.
+    const kinds: Record<string, string> = {
+      integer: 'int', bigint: 'int', text: 'text', date: 'time', 'timestamp with time zone': 'time',
+    };
+    expect(tables.map((t) => [t.name, t.columns.map((c) => [c.name, kinds[c.type]])])).toEqual(
+      [...TABLE_KINDS].map(([name, columns]) => [name, [...columns]]),
+    );
   });
 
   it('every listed column can be referenced with a qualifier', async () => {

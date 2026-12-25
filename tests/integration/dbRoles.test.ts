@@ -365,20 +365,44 @@ describe('pools', () => {
   const SETTINGS = `SELECT current_setting('transaction_read_only') AS read_only,
     current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock,
     current_setting('idle_in_transaction_session_timeout') AS idle,
-    current_setting('search_path') AS path`;
-  const expected = { statement: '3s', lock: '1s', idle: '5s', path: 'analytics' };
+    current_setting('search_path') AS path, current_setting('work_mem') AS mem,
+    current_setting('max_parallel_workers_per_gather') AS workers, current_setting('temp_file_limit') AS temp,
+    current_setting('standard_conforming_strings') AS strings`;
+  const expected = { statement: '3s', lock: '1s', idle: '5s', path: 'analytics', mem: '4MB', workers: '0', strings: 'on' };
 
   it('gives gatekeeper_ro the settings at connection start', async () => {
     await asRole('gatekeeper_ro', async (client) => {
-      expect((await client.query(SETTINGS)).rows[0]).toEqual({ read_only: 'off', ...expected });
+      expect((await client.query(SETTINGS)).rows[0]).toEqual({ read_only: 'off', ...expected, temp: '16MB' });
     });
+  });
+
+  it('holds each of them as a role setting, not as a server default', async () => {
+    const { rows } = await admin('postgres', (c) =>
+      c.query<{ rolconfig: string[] }>("SELECT rolconfig FROM pg_roles WHERE rolname = 'gatekeeper_ro'"),
+    );
+    expect([...rows[0]!.rolconfig].sort()).toEqual([
+      'idle_in_transaction_session_timeout=5000ms',
+      'lock_timeout=1000ms',
+      'max_parallel_workers_per_gather=0',
+      'search_path=analytics',
+      'statement_timeout=3000ms',
+      'temp_file_limit=16MB',
+      'work_mem=4MB',
+    ]);
   });
 
   it('sets them again in every read-only transaction, without role defaults', async () => {
     const { user, password } = connection('gatekeeper_analytics');
-    await withPools(config(url(user as string, password as string, 'gatekeeper_analytics')), async (pools) => {
+    // A session that starts with none of the values, so each must come from the transaction.
+    const options = [
+      'statement_timeout=0', 'lock_timeout=0', 'idle_in_transaction_session_timeout=0',
+      'search_path=public', 'standard_conforming_strings=off', 'work_mem=64MB', 'max_parallel_workers_per_gather=4',
+    ].map((setting) => `-c ${setting}`);
+    const weak = `${url(user as string, password as string, 'gatekeeper_analytics')}?options=${encodeURIComponent(options.join(' '))}`;
+    await withPools(config(weak), async (pools) => {
       const result = await pools.analytics.readOnly((query) => query(SETTINGS));
-      expect(result.rows[0]).toEqual({ read_only: 'on', ...expected });
+      // temp_file_limit is superuser-only and so is not among the SET LOCAL statements.
+      expect(result.rows[0]).toEqual({ read_only: 'on', ...expected, temp: '-1' });
       // Even the administrator account cannot write through this path.
       expect(await sqlstate(pools.analytics.readOnly((q) => q('DELETE FROM orders')))).toBe('25006');
     });
@@ -386,13 +410,13 @@ describe('pools', () => {
 
   it('keeps no session state and refuses stacked statements and late queries', async () => {
     await withPools(roConfig(), async (pools) => {
-      // work_mem is not one of the SET LOCAL settings, so nothing would cover up a leak.
-      const STATE = "SELECT pg_backend_pid() AS pid, current_setting('work_mem') AS mem";
+      // Not one of the SET LOCAL settings, so nothing would cover up a leak.
+      const STATE = "SELECT pg_backend_pid() AS pid, current_setting('maintenance_work_mem') AS mem";
       let late: Parameters<Parameters<typeof pools.analytics.readOnly>[0]>[0] | undefined;
       const before = await pools.analytics.readOnly(async (query) => {
         late = query;
         const state = await query(STATE);
-        await query("SET work_mem = '64kB'");
+        await query("SET maintenance_work_mem = '1MB'");
         return state.rows[0];
       });
       const after = await pools.analytics.readOnly((query) => query(STATE));
@@ -436,6 +460,17 @@ describe('pools', () => {
       expect(await orderCount()).toEqual(before);
     },
   );
+
+  it.each(['COMMIT', 'ROLLBACK'])('does not succeed after a %s that the callback did not await', async (statement) => {
+    await withPools(config(adminUrl()), async (pools) => {
+      const attempt = pools.analytics.readOnly(async (query) => {
+        void query(statement);
+        return 'returned early';
+      });
+      await expect(attempt).rejects.toThrow(ENDED);
+      expect((await pools.analytics.readOnly((q) => q('SELECT 1 AS one'))).rows).toEqual([{ one: 1 }]);
+    });
+  });
 
   it('sends nothing after a COMMIT that fails', async () => {
     const before = await orderCount();

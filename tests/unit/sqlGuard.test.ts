@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_AGGREGATE_CALLS,
+  MAX_ARGS,
   MAX_COLUMNS,
-  MAX_CTES,
   MAX_DEPTH,
-  MAX_FROM_ITEMS,
-  MAX_SELECTS,
+  MAX_IN_ITEMS,
+  MAX_LIKE_OPERATORS,
+  MAX_LIKE_PATTERN_CHARS,
+  MAX_NODES,
+  MAX_NUMBER_DIGITS,
+  MAX_PRODUCT_OPERATORS,
+  MAX_SCALAR_CALLS,
+  MAX_STRING_CHARS,
+  MAX_SUM_OPERATORS,
   SqlGuardError,
   guardSql,
 } from '../../src/policy/sqlGuard.js';
@@ -18,10 +26,31 @@ const run = (sql: string, params = 0, cap = 50) =>
     return (error as SqlGuardError).code;
   });
 
-const rejects = (cases: string[]) =>
-  it.each(cases)('rejects: %s', async (sql) => {
-    expect(await run(sql)).toBe('SQL_GUARD_REJECTED');
+const REJECTED = 'SQL_GUARD_REJECTED';
+
+/** A case is the SQL, or the SQL and its parameter count. */
+type Case = string | [string, number];
+const each = (cases: Case[]): [string, number][] => cases.map((c) => (typeof c === 'string' ? [c, 0] : c));
+
+const rejects = (cases: Case[]) =>
+  it.each(each(cases))('rejects: %s', async (sql, params) => {
+    expect(await run(sql, params)).toBe(REJECTED);
   });
+
+const accepts = (cases: Case[]) =>
+  it.each(each(cases))('accepts: %s', async (sql, params) => {
+    expect(await run(sql, params)).toContain('AS gk_guarded LIMIT 51');
+  });
+
+const times = <T>(n: number, make: (index: number) => T): T[] => Array.from({ length: n }, (_, i) => make(i));
+
+/** The one-past-the-limit case is refused and the at-the-limit case is not. */
+async function bound(limit: number, sql: (n: number) => Case): Promise<void> {
+  const [[at, atParams]] = each([sql(limit)]) as [[string, number]];
+  const [[past, pastParams]] = each([sql(limit + 1)]) as [[string, number]];
+  expect(await run(at, atParams), at).toContain('gk_guarded');
+  expect(await run(past, pastParams), past).toBe(REJECTED);
+}
 
 describe('mcp05_sql_guard_rejected: statements', () => {
   rejects([
@@ -34,7 +63,7 @@ describe('mcp05_sql_guard_rejected: statements', () => {
     'SELECT 1 /* unterminated',
     'SELECT 1\0; DROP TABLE orders',
     'DROP TABLE analytics.orders',
-    "INSERT INTO analytics.orders (id) VALUES (999)",
+    'INSERT INTO analytics.orders (id) VALUES (999)',
     "UPDATE analytics.orders SET status = 'x'",
     'DELETE FROM analytics.orders',
     'TRUNCATE analytics.orders',
@@ -47,24 +76,62 @@ describe('mcp05_sql_guard_rejected: statements', () => {
     'EXPLAIN ANALYZE SELECT 1',
     'PREPARE p AS SELECT 1',
     "DO 'x'",
-    'VALUES (1)',
     'SELECT * INTO stolen FROM analytics.orders',
     'SELECT * FROM analytics.orders FOR UPDATE',
     'SELECT * FROM analytics.orders FOR SHARE',
-    'SELECT * FROM (SELECT * FROM analytics.orders FOR KEY SHARE) AS s',
-    'WITH a AS (SELECT * FROM analytics.orders FOR NO KEY UPDATE) SELECT * FROM a',
-    'SELECT 1 UNION SELECT id FROM analytics.orders FOR UPDATE',
+    'SELECT * FROM analytics.orders FOR NO KEY UPDATE',
     'SELECT 1; SELECT 2',
     'SELECT 1; DROP TABLE analytics.orders',
     'SELECT 1 -- x\n; DROP TABLE analytics.orders',
-    'WITH d AS (DELETE FROM analytics.orders RETURNING *) SELECT * FROM d',
-    "WITH i AS (INSERT INTO analytics.orders (id) VALUES (1) RETURNING id) SELECT * FROM i",
-    'WITH u AS (UPDATE analytics.orders SET memo = NULL RETURNING *) SELECT * FROM u',
-    'WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r',
   ]);
 });
 
-describe('mcp05_sql_guard_rejected: relations and CTE scope', () => {
+describe('one flat SELECT: no WITH, set operation, VALUES or subquery', () => {
+  rejects([
+    // WITH in every form.
+    'WITH a AS (SELECT 1) SELECT 1',
+    'WITH a AS (SELECT id FROM orders) SELECT id FROM orders',
+    'WITH orders AS (SELECT * FROM orders) SELECT * FROM orders',
+    'WITH a AS MATERIALIZED (SELECT 1) SELECT 1',
+    'WITH a AS NOT MATERIALIZED (SELECT 1) SELECT 1',
+    'WITH RECURSIVE r AS (SELECT 1) SELECT 1',
+    'WITH d AS (DELETE FROM analytics.orders RETURNING *) SELECT 1',
+    "WITH i AS (INSERT INTO analytics.orders (id) VALUES (1) RETURNING id) SELECT 1",
+    'WITH u AS (UPDATE analytics.orders SET memo = NULL RETURNING *) SELECT 1',
+    // Set operations.
+    'SELECT id FROM orders UNION SELECT id FROM customers',
+    'SELECT id FROM orders UNION ALL SELECT id FROM orders',
+    'SELECT id FROM orders INTERSECT SELECT id FROM customers',
+    'SELECT id FROM orders EXCEPT SELECT 1',
+    // VALUES.
+    'VALUES (1)',
+    'SELECT * FROM (VALUES (1)) v',
+    // Subqueries anywhere.
+    // Naming no column of theirs, so only the ban on the subquery itself refuses these.
+    'SELECT 1 FROM (SELECT 1) s',
+    'SELECT count(*) FROM (SELECT * FROM pg_class) s',
+    'SELECT 1 FROM orders o JOIN (SELECT 1) s ON s.x = o.id',
+    'SELECT * FROM (SELECT * FROM orders) s',
+    'SELECT id FROM (SELECT id FROM orders) s',
+    'SELECT (SELECT 1)',
+    'SELECT (SELECT max(id) FROM orders) FROM customers',
+    'SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM customers)',
+    'SELECT id FROM orders WHERE id IN (SELECT id FROM customers)',
+    'SELECT id FROM orders WHERE id = ANY (SELECT id FROM customers)',
+    'SELECT id FROM orders WHERE id > ALL (SELECT id FROM customers)',
+    'SELECT id FROM orders WHERE id = (SELECT 1)',
+    'SELECT id FROM orders ORDER BY (SELECT 1)',
+    'SELECT c.id FROM customers c JOIN orders o ON o.customer_id = c.id AND EXISTS (SELECT 1)',
+    'SELECT c.id FROM customers c, LATERAL (SELECT id FROM orders) s',
+    'SELECT c.id FROM customers c JOIN LATERAL (SELECT id FROM orders) s ON s.id = c.id',
+    // Functions in FROM.
+    'SELECT * FROM generate_series(1, 1000000000)',
+    "SELECT * FROM dblink('x', 'select 1') AS t(a int)",
+    'SELECT 1 FROM orders o JOIN generate_series(1, 2) g ON g = o.id',
+  ]);
+});
+
+describe('mcp05_sql_guard_rejected: relations', () => {
   rejects([
     'SELECT * FROM pg_class',
     'SELECT * FROM pg_catalog.pg_class',
@@ -73,27 +140,128 @@ describe('mcp05_sql_guard_rejected: relations and CTE scope', () => {
     'SELECT * FROM other.analytics.orders',
     'SELECT * FROM pg_authid',
     'SELECT * FROM "Orders"',
-    'SELECT * FROM analytics.orders, pg_roles',
-    'SELECT * FROM analytics.orders o JOIN pg_roles r ON true',
-    'SELECT (SELECT rolname FROM pg_roles LIMIT 1)',
-    'SELECT 1 WHERE EXISTS (SELECT 1 FROM pg_roles)',
-    'SELECT 1 FROM analytics.orders WHERE id IN (SELECT oid FROM pg_class)',
-    'SELECT * FROM (SELECT * FROM pg_settings) AS s',
-    'SELECT 1 UNION SELECT oid FROM pg_class',
-    'SELECT count(*) FROM analytics.orders ORDER BY (SELECT relname FROM pg_class LIMIT 1)',
-    'SELECT CASE WHEN true THEN (SELECT usename FROM pg_user) END',
-    // A CTE body does not see its own name, so that name is the real relation.
-    'WITH pg_authid AS (SELECT * FROM pg_authid) SELECT * FROM pg_authid',
-    // A CTE of one arm is not visible in the other.
-    '(WITH pg_roles AS (SELECT 1) SELECT * FROM pg_roles) UNION SELECT 1 FROM pg_roles',
-    'SELECT 1 UNION (WITH pg_roles AS (SELECT 1) SELECT * FROM pg_roles) UNION SELECT oid FROM pg_roles',
-    // A later CTE is not visible to an earlier one.
-    'WITH a AS (SELECT * FROM pg_roles), pg_roles AS (SELECT 1) SELECT * FROM a',
-    // A CTE of an inner query does not reach outside it.
-    'SELECT * FROM (WITH pg_roles AS (SELECT 1) SELECT * FROM pg_roles) s, pg_roles',
-    // A schema-qualified name is never a CTE.
-    'WITH orders AS (SELECT 1) SELECT * FROM public.orders',
-    'WITH pg_class AS (SELECT 1) SELECT * FROM pg_catalog.pg_class',
+    'SELECT 1 FROM orders o JOIN pg_roles r ON r.oid = o.id',
+    'SELECT * FROM orders AS o(a, b)',
+    'SELECT * FROM analytics.orders TABLESAMPLE system(1)',
+  ]);
+});
+
+describe('joins', () => {
+  const on = (condition: string) => `SELECT c.id FROM customers c JOIN orders o ON ${condition}`;
+
+  rejects([
+    'SELECT 1 FROM orders, customers',
+    'SELECT 1 FROM orders o, customers c WHERE o.customer_id = c.id',
+    'SELECT 1 FROM orders CROSS JOIN customers',
+    'SELECT 1 FROM orders NATURAL JOIN customers',
+    'SELECT 1 FROM orders JOIN customers USING (id)',
+    'SELECT 1 FROM orders o RIGHT JOIN customers c ON o.customer_id = c.id',
+    'SELECT 1 FROM orders o FULL JOIN customers c ON o.customer_id = c.id',
+    'SELECT 1 FROM (orders o JOIN customers c ON o.customer_id = c.id) AS j',
+    'SELECT 1 FROM orders o JOIN customers c ON o.customer_id = c.id AS j',
+    // The right side may not be a join of its own.
+    'SELECT 1 FROM customers c JOIN (orders o JOIN support_metrics s ON s.id = o.id) ON o.customer_id = c.id',
+    // Conditions that would act as a cross join.
+    on('true'),
+    on('1 = 1'),
+    on('o.id > 0'),
+    on('o.id = o.id'),
+    on('c.id = c.id'),
+    on('o.customer_id = 1'),
+    on('o.customer_id > c.id'),
+    on('o.customer_id <> c.id'),
+    on('o.customer_id = c.id OR true'),
+    on('NOT (o.customer_id = c.id)'),
+    on('customer_id = c.id'),
+    on('coalesce(o.customer_id, 1) = c.id'),
+    on('o.customer_id = c.id + 0'),
+    // The third table must be tied to an earlier one, not only the first two to each other.
+    'SELECT 1 FROM customers c JOIN orders o ON o.customer_id = c.id JOIN support_metrics s ON o.customer_id = c.id',
+    'SELECT 1 FROM customers c JOIN orders o ON o.customer_id = c.id JOIN support_metrics s ON s.id = s.customer_id',
+    // A table that is only joined later is not in scope yet.
+    'SELECT 1 FROM customers c JOIN orders o ON o.customer_id = s.id JOIN support_metrics s ON s.id = c.id',
+  ]);
+
+  accepts([
+    on('o.customer_id = c.id'),
+    on('c.id = o.customer_id AND o.amount_cents > 0'),
+    on("o.amount_cents > 0 AND (o.customer_id = c.id AND o.status = 'paid')"),
+    'SELECT c.name, o.amount_cents FROM analytics.customers c JOIN analytics.orders AS o ON o.customer_id = c.id',
+    'SELECT orders.id FROM customers LEFT JOIN orders ON analytics.orders.customer_id = analytics.customers.id',
+    `SELECT c.name, o.id, s.subject FROM customers c
+       JOIN orders o ON o.customer_id = c.id LEFT OUTER JOIN support_metrics s ON s.customer_id = c.id`,
+    'SELECT c.name, d.day FROM customers c INNER JOIN daily_revenue d ON d.region = c.region',
+  ]);
+
+  it('allows two joins and no third', async () => {
+    const two =
+      'SELECT 1 FROM customers c JOIN orders o ON o.customer_id = c.id JOIN support_metrics s ON s.customer_id = c.id';
+    expect(await run(two)).toContain('gk_guarded');
+    expect(await run(`${two} JOIN daily_revenue d ON d.region = c.region`)).toBe(REJECTED);
+  });
+
+  it.each([
+    ['the same table twice', 'SELECT 1 FROM orders a JOIN orders b ON a.id = b.id'],
+    ['the same table with and without schema', 'SELECT 1 FROM orders a JOIN analytics.orders b ON a.id = b.id'],
+    [
+      'the same range name twice',
+      'SELECT 1 FROM customers c JOIN orders o ON o.customer_id = c.id JOIN support_metrics o ON o.id = c.id',
+    ],
+    ['an alias that is another table', 'SELECT 1 FROM orders AS customers'],
+    ['an alias that is another table, in a join', 'SELECT 1 FROM orders o JOIN customers AS support_metrics ON o.id = support_metrics.id'],
+  ])('rejects %s', async (_label, sql) => {
+    expect(await run(sql)).toBe(REJECTED);
+  });
+
+  it('accepts an alias equal to its own table name', async () => {
+    expect(await run('SELECT orders.id FROM orders AS orders')).toContain('gk_guarded');
+  });
+});
+
+describe('column resolution: whole rows, system columns and row.function', () => {
+  rejects([
+    'SELECT c FROM customers c',
+    'SELECT customers FROM analytics.customers',
+    'SELECT length(c::text) FROM customers c',
+    'SELECT c.*::text FROM customers c',
+    'SELECT coalesce(c.*) FROM customers c',
+    'SELECT count(c.*) FROM customers c',
+    'SELECT id FROM customers c WHERE c.* IS NOT NULL',
+    'SELECT count(*) FROM customers c GROUP BY c',
+    'SELECT id FROM customers c ORDER BY c',
+    'SELECT id AS c FROM customers c ORDER BY c::text',
+    'SELECT id AS n FROM customers c WHERE n > 0',
+    'SELECT id AS n FROM customers c ORDER BY n + 1',
+    'SELECT nope FROM customers',
+    'SELECT x.id FROM customers c',
+    'SELECT customers.id FROM customers c',
+    'SELECT analytics.customers.id FROM customers c',
+    'SELECT public.customers.id FROM customers',
+    'SELECT c.amount_cents FROM customers c',
+    'SELECT c.id FROM customers c JOIN orders o ON o.customer_id = c.nope AND o.customer_id = c.id',
+    'SELECT id FROM orders o WHERE o.name IS NULL',
+    'SELECT (c).id FROM customers c',
+    'SELECT c.id.x FROM customers c',
+    ...['tableoid', 'ctid', 'xmin', 'xmax', 'cmin', 'cmax'].flatMap((name) => [
+      `SELECT ${name} FROM orders`,
+      `SELECT o.${name} FROM orders o`,
+    ]),
+    "SELECT id FROM orders WHERE tableoid = '1'",
+    'SELECT id FROM orders ORDER BY ctid',
+    // PostgreSQL reads this GROUP BY as the system column, not the output name.
+    'SELECT count(*) AS xmin FROM orders GROUP BY xmin',
+    // Attribute notation calls a function on the row.
+    'SELECT c.pg_column_size FROM analytics.customers c',
+    'SELECT analytics.customers.row_to_json FROM analytics.customers',
+    'SELECT (c).pg_typeof FROM analytics.customers c',
+  ]);
+
+  accepts([
+    'SELECT id AS xmin FROM orders ORDER BY xmin',
+    'SELECT id AS ctid FROM orders',
+    'SELECT status AS s, count(*) AS n FROM orders GROUP BY s ORDER BY n DESC, s',
+    'SELECT analytics.orders.id FROM analytics.orders',
+    'SELECT orders.id FROM analytics.orders',
   ]);
 });
 
@@ -103,78 +271,89 @@ describe('mcp05_sql_guard_rejected: functions, operators and syntax', () => {
     "SELECT current_setting('server_version')",
     "SELECT pg_read_file('/etc/passwd')",
     'SELECT pg_sleep(10)',
-    "SELECT pg_sleep_for('10 seconds')",
-    'SELECT pg_sleep_until(now())',
     'SELECT pg_catalog.pg_sleep(1)',
     'SELECT pg_cancel_backend(1)',
-    'SELECT pg_terminate_backend(1)',
     'SELECT pg_advisory_lock(1)',
     "SELECT query_to_xml('select 1', true, true, '')",
-    'SELECT * FROM generate_series(1, 1000000000)',
-    'SELECT generate_series(1, 1000000000)',
-    "SELECT * FROM dblink('x', 'select 1') AS t(a int)",
     'SELECT lo_create(0)',
-    "SELECT lo_from_bytea(0, 'x')",
-    "SELECT lo_export(1, '/tmp/x')",
     "SELECT repeat('a', 100000000)",
     "SELECT lpad('a', 100000000)",
-    "SELECT rpad('a', 100000000)",
     "SELECT format('%100000000s', 'a')",
     "SELECT concat('a', 'b')",
     "SELECT replace('aaa', 'a', 'aaaa')",
-    "SELECT 'a' || 'b'",
-    'SELECT string_agg(memo, memo) FROM analytics.orders',
-    'SELECT array_agg(memo) FROM analytics.orders',
+    'SELECT string_agg(memo, memo) FROM orders',
+    'SELECT array_agg(memo) FROM orders',
+    'SELECT md5(memo) FROM orders',
     'SELECT version()',
     "SELECT nextval('s')",
     'SELECT unnest(array[1,2])',
-    "SELECT pg_catalog.btrim('a')",
+    'SELECT generate_series(1, 1000000000)',
     "SELECT pg_catalog.lower('a')",
-    'SELECT public.lower(name) FROM analytics.customers',
-    // Attribute notation calls a function on the row.
-    'SELECT c.pg_column_size FROM analytics.customers c',
-    'SELECT c.to_json FROM analytics.customers AS c(id, to_json)',
-    'SELECT analytics.customers.row_to_json FROM analytics.customers',
-    'SELECT (c).pg_typeof FROM analytics.customers c',
+    'SELECT public.lower(name) FROM customers',
+    'SELECT now()',
     'SELECT current_user',
-    'SELECT session_user',
-    'SELECT current_schema',
     'SELECT current_date',
     'SELECT user',
+    // Forms that were allowed before the guard was narrowed.
+    'SELECT round(avg(amount_cents), 2) FROM orders',
+    'SELECT trunc(avg(amount_cents), 1000) FROM orders',
+    'SELECT abs(amount_cents) FROM orders',
+    'SELECT trim(name) FROM customers',
+    'SELECT substring(name, 1, 2) FROM customers',
+    "SELECT substring(name, '(x+)+y') FROM customers",
+    "SELECT position('a' in name) FROM customers",
+    'SELECT extract(year FROM signed_up) FROM customers',
+    'SELECT greatest(id, 1) FROM customers',
+    'SELECT bool_and(id > 0) FROM customers',
+    'SELECT CASE id WHEN 1 THEN 2 END FROM customers',
+    'SELECT id IS DISTINCT FROM 1 FROM customers',
+    'SELECT (id > 1) IS TRUE FROM customers',
+    'SELECT id FROM customers WHERE id BETWEEN SYMMETRIC 2 AND 1',
+    // Operators.
     "SELECT 'a' ~ '(a+)+'",
-    "SELECT 'a' SIMILAR TO 'a'",
-    'SELECT 2 ^ 1000000',
-    'SELECT 1 OPERATOR(pg_catalog.=) 1',
+    "SELECT name SIMILAR TO 'a' FROM customers",
+    "SELECT name LIKE 'a#%' ESCAPE '#' FROM customers",
+    "SELECT 'a' || 'b'",
+    'SELECT 2 ^ 2',
+    'SELECT id ^ id FROM orders',
+    'SELECT |/ 4',
     'SELECT @ 1',
-    'SELECT 1 = ANY(array[1])',
-    'SELECT array[1]',
+    'SELECT 1 & 1',
+    'SELECT 1 << 30',
+    'SELECT 1 OPERATOR(pg_catalog.=) 1',
+    // Rows, arrays, collation, windows, grouping sets.
     'SELECT row(1, 2)',
-    'SELECT name COLLATE "C" FROM analytics.customers',
-    'SELECT count(*) OVER () FROM analytics.orders',
-    'SELECT * FROM analytics.orders TABLESAMPLE system(1)',
-    'SELECT count(*) FROM analytics.orders GROUP BY CUBE (status)',
-    'SELECT * FROM analytics.orders FETCH FIRST 1 ROW WITH TIES',
+    'SELECT (1, 2) = (1, 2)',
+    'SELECT array[1]',
+    'SELECT 1 = ANY(array[1])',
+    'SELECT name COLLATE "C" FROM customers',
+    'SELECT count(*) OVER () FROM orders',
+    'SELECT sum(id) OVER (PARTITION BY status) FROM orders',
+    'SELECT count(*) FROM orders WINDOW w AS (PARTITION BY status)',
+    'SELECT count(*) FROM orders GROUP BY CUBE (status)',
+    'SELECT count(*) FROM orders GROUP BY ROLLUP (status)',
+    'SELECT count(*) FROM orders GROUP BY GROUPING SETS (status)',
+    'SELECT count(*) FROM orders GROUP BY DISTINCT status',
+    'SELECT DISTINCT ON (status) status FROM orders',
+    'SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) FROM orders',
+    'SELECT count(id ORDER BY id) FROM orders',
+    'SELECT lower(DISTINCT name) FROM customers',
+    'SELECT lower(name) FILTER (WHERE true) FROM customers',
+    'SELECT lower(*) FROM customers',
+    'SELECT * FROM orders FETCH FIRST 1 ROW WITH TIES',
     "SELECT B'1'",
-    "SELECT xmlelement(name x)",
+    'SELECT xmlelement(name x)',
     "SELECT JSON_EXISTS('{}'::jsonb, '$.a')",
-  ]);
-});
-
-describe('mcp05_sql_guard_rejected: whole-row values, which grow exponentially when nested', () => {
-  rejects([
-    'SELECT c FROM customers c',
-    'SELECT customers FROM analytics.customers',
-    'SELECT length(c::text) FROM customers c',
-    'SELECT c.*::text FROM customers c',
-    'SELECT coalesce(c.*) FROM customers c',
-    'SELECT count(c.*) FROM customers c',
-    'SELECT id FROM customers c WHERE c.* IS NOT NULL',
-    'SELECT x FROM (SELECT 1 AS id) x',
-    'WITH t AS (SELECT 1 AS id) SELECT t FROM t',
-    'SELECT j FROM (orders JOIN customers USING (id)) j',
-    'SELECT t1 FROM (SELECT t0 AS l, t0 AS r FROM (SELECT 1 AS v) t0) t1',
-    // The name is collected wherever it is declared, also after the use.
-    'SELECT (SELECT c) FROM customers c',
+    "SELECT date_trunc(name, ordered_at) FROM orders, customers",
+    "SELECT date_trunc('millennium', ordered_at) FROM orders",
+    'SELECT date_trunc($1, ordered_at) FROM orders',
+    "SELECT date_trunc('day', interval '1 day')",
+    "SELECT date_trunc('day', ordered_at, 'UTC') FROM orders",
+    'SELECT date_trunc(status, ordered_at) FROM orders',
+    'SELECT upper(id) FROM orders',
+    'SELECT sum(memo) FROM orders',
+    "SELECT sum('1') FROM orders",
+    'SELECT max(id > 0) FROM orders',
   ]);
 });
 
@@ -206,6 +385,143 @@ describe('mcp05_reg_casts_rejected', () => {
   ]);
 });
 
+describe('no wide number reaches an operator', () => {
+  const from = (expression: string) => `SELECT ${expression} FROM orders`;
+
+  rejects(
+    [
+      // Written as literals.
+      '1e65000',
+      '1E5',
+      '1.5e3',
+      '1_000.5',
+      '1_000_000_000_000',
+      '0x1FFFFFFFFF',
+      '-0x1FFFFFFFFF',
+      '0o77777777777777',
+      '0b111111111111111111111111111111111',
+      '- /* c */ 1e5',
+      // Written as strings, then coerced.
+      "'1e65000'::numeric",
+      "numeric '1e65000'",
+      "CAST('NaN' AS numeric)",
+      "'Infinity'::numeric",
+      "'1e65000'::text::numeric",
+      "('1e65000'::text)::numeric",
+      "lower('1E65000')::numeric",
+      "avg(id) * '1e65000'",
+      "'1e65000' * id",
+      "id + '1'",
+      "-'1'",
+      "avg(amount_cents) - '1e65000'",
+      "coalesce(avg(id), '1e65000')",
+      "coalesce('1e65000', avg(id))",
+      "coalesce(null, '1e65000', avg(id))",
+      "nullif('1e65000', avg(id))",
+      "nullif(avg(id), '1e65000')",
+      "CASE WHEN true THEN '1e65000' ELSE avg(id) END",
+      "CASE WHEN true THEN avg(id) ELSE '1e65000' END",
+      "coalesce(coalesce('1e65000', '2'), avg(id))",
+      // Read from a text column, whose content is not trusted.
+      'memo::numeric',
+      'CAST(memo AS numeric)',
+      'lower(memo)::numeric',
+      "coalesce(memo, '0')::numeric",
+      'max(memo)::numeric',
+      'memo * 2',
+      'sum(memo::numeric)',
+    ].map(from),
+  );
+
+  rejects(
+    ['$1::numeric', 'CAST($1 AS numeric)', 'avg(id) * $1', '$1 * id', '$1 + 1', 'coalesce(avg(id), $1)', '$1::text::numeric', 'sum($1)'].map(
+      (expression): Case => [from(expression), 1],
+    ),
+  );
+
+  accepts([
+    [from('$1::int8 * amount_cents'), 1],
+    [from('amount_cents > $1'), 1],
+    ['SELECT id FROM orders GROUP BY id HAVING avg(amount_cents) > $1', 1],
+    from("'12'::int * 2"),
+    from('memo::int + 1'),
+    from('CAST(amount_cents AS numeric) * 2 / 100 % 7'),
+    from('coalesce(avg(amount_cents), 0) / 100'),
+    from('coalesce(sum(amount_cents), 0.0)'),
+    from("coalesce(memo, '1e65000')"),
+    from("nullif(status, 'x')"),
+    from('amount_cents / nullif(id, 0)'),
+    from('- 5 + -(1.5) + .5 + 5.'),
+  ]);
+
+  // The parser folds these into ordinary 32-bit integers.
+  accepts([from('0x10 + 0o7 + 0b11 + 1_000 + -0x10'), from('- /* /* */ 5 */ 5 - -- 1e65000\n 2.5')]);
+
+  // Each was accepted while the guard read the source text again to check a literal.
+  describe('a sign and a comment in front of a wide literal', () => {
+    const nested = '(-/* /* */ 5 */ 1e65000)';
+    rejects([
+      'SELECT -/* /* */ 5 */ 1e65000 AS a',
+      'SELECT - -- 5\n 1e65000 AS a',
+      `SELECT ${Array(5).fill(nested).join(' * ')} > 0 AS a FROM orders`,
+      'SELECT - /* 5 */ -- 5\n /* /* 5 */ */ 1e65000',
+      "SELECT CAST(-/* /* */ 5 */ 1e65000 AS numeric)",
+      'SELECT -/* /* */ 5 */ 1234567890123456789.5',
+    ]);
+  });
+
+  // With no typed operand PostgreSQL computes these in double precision, not in integers.
+  rejects([
+    from('+NULL'),
+    from('-NULL'),
+    from('- (NULL)'),
+    from('NULL + NULL'),
+    from('coalesce(+NULL, 999999999999999999) * 999999999999999999'),
+    from('-coalesce(NULL, NULL)'),
+    from('(CASE WHEN true THEN NULL END) * NULL'),
+  ]);
+  accepts([from('id + NULL'), from('NULL * amount_cents')]);
+
+  it('limits the digits of a literal', async () => {
+    await bound(MAX_NUMBER_DIGITS, (n) => `SELECT ${'9'.repeat(n)}`);
+    await bound(MAX_NUMBER_DIGITS, (n) => `SELECT -${'9'.repeat(n - 1)}.9`);
+    await bound(MAX_NUMBER_DIGITS, (n) => `SELECT id FROM orders WHERE id < 0.${'9'.repeat(n - 1)}`);
+  });
+});
+
+// The two queries of the earlier reviews of this card, in their original shape.
+describe('card 1.3 reviewer proofs of concept', () => {
+  it('R1: a reused range name hides a heavy subquery behind an outer table', async () => {
+    const k = 30;
+    let s = 'SELECT x.* FROM (SELECT id FROM customers) x';
+    for (let n = 0; n < 4; n += 1) s = `SELECT x.* FROM (SELECT ${Array(k).fill('id').join('+')} AS id FROM (${s}) y) x`;
+    const query = `SELECT l.id FROM support_metrics x, LATERAL (${s}) l`;
+    expect(query).toHaveLength(620);
+    expect(await run(query)).toBe(REJECTED);
+  });
+
+  const balanced = (n: number, term: string): string =>
+    n === 1 ? term : `(${balanced(Math.floor(n / 2), term)}+${balanced(n - Math.floor(n / 2), term)})`;
+
+  it('R2: large numeric multiplications in one row, which statement_timeout does not stop', async () => {
+    const query = `WITH c AS MATERIALIZED(SELECT 1e65000::numeric-1 AS id) SELECT (${balanced(230, 'id*id')}) > 0 AS a FROM c`;
+    expect(await run(query)).toBe(REJECTED);
+  });
+
+  it.each([
+    ['a literal', '1e65000::numeric', 0],
+    ['a string', "'1e65000'::numeric", 0],
+    ['a parameter', '$1::numeric', 1],
+    ['a text column', 'memo::numeric', 0],
+    ['an implicit string', "(avg(id)*'1e65000')", 0],
+  ])('R2 without a CTE, from %s', async (_label, value, params) => {
+    const term = `${value}*${value}`;
+    for (const terms of [1, 2, 40]) {
+      expect(await run(`SELECT (${balanced(terms, term)}) > 0 AS a FROM orders`, params)).toBe(REJECTED);
+    }
+  });
+});
+
 describe('strict parameter parity', () => {
   it.each([
     ['SELECT $1', 0],
@@ -216,7 +532,7 @@ describe('strict parameter parity', () => {
     ['SELECT $0', 0],
     ['SELECT $2147483647', 1],
   ])('rejects %s with %i params', async (sql, count) => {
-    expect(await run(sql, count)).toBe('SQL_GUARD_REJECTED');
+    expect(await run(sql, count)).toBe(REJECTED);
   });
 
   it('accepts exactly $1..$N, repeated or not', async () => {
@@ -224,193 +540,220 @@ describe('strict parameter parity', () => {
   });
 });
 
-/** A chain of `levels` queries, each using the column of the one before `copies` times. */
-function chain(form: 'subquery' | 'cte', levels: number, copies: number): string {
-  const times = Array<string>(copies).fill('x').join('+');
-  if (form === 'subquery') {
-    let sql = 'SELECT id AS x FROM orders';
-    for (let n = 1; n <= levels; n += 1) sql = `SELECT ${times} AS x FROM (${sql}) s${n}`;
-    return sql;
-  }
-  let sql = 'WITH a0 AS (SELECT id AS x FROM orders)';
-  for (let n = 1; n <= levels; n += 1) sql += `, a${n} AS (SELECT ${times} AS x FROM a${n - 1})`;
-  return `${sql} SELECT x FROM a${levels}`;
-}
-
-const nest = (levels: number, wrap: (inner: string) => string): string => {
-  let expression = 'id > 0';
-  for (let n = 0; n < levels; n += 1) expression = wrap(expression);
-  return `SELECT 1 FROM orders WHERE ${expression}`;
-};
-
-describe('planner and parser expansion', () => {
-  // Each of these ran a PostgreSQL 16 backend out of memory, or was on the way to it.
-  it.each([
-    ['nested subqueries', chain('subquery', 6, 10)],
-    ['single-use CTEs', chain('cte', 6, 10)],
-    ['one reference per level, many levels of two', chain('subquery', 11, 3)],
-    ['nested BETWEEN', nest(16, (e) => `(${e}) BETWEEN false AND true`)],
-    ['nested NOT BETWEEN', nest(16, (e) => `(${e}) NOT BETWEEN false AND true`)],
-    ['nested IN', nest(9, (e) => `(${e}) IN (id > 1, id > 2, id > 3, id > 4)`)],
-    ['through a set operation', `SELECT y+y+y+y+y+y+y+y+y+y FROM (${chain('subquery', 3, 10)} UNION SELECT 1) u(y)`],
-    ['through scalar subqueries', chain('subquery', 5, 10).replace('SELECT id AS x', 'SELECT (SELECT id) AS x')],
-    ['through a full join', 'SELECT 1 FROM (SELECT ' + 'id+'.repeat(60) + 'id AS i FROM orders) a FULL JOIN (SELECT id AS i FROM orders) b USING (i) WHERE ' + Array<string>(100).fill('i > 0').join(' AND ')],
-  ])('rejects %s', async (_label, sql) => {
-    expect(sql.length).toBeLessThanOrEqual(2000);
-    expect(await run(sql)).toBe('SQL_GUARD_REJECTED');
+describe('hard bounds', () => {
+  it('nodes', async () => {
+    // A target, the AND, and three nodes per condition.
+    await bound((MAX_NODES - 2 - ((MAX_NODES - 2) % 3)) / 3, (n) => `SELECT 1 FROM orders WHERE ${times(n, () => 'id > 0').join(' AND ')}`);
   });
 
-  it('rejects NOT MATERIALIZED, which forces a CTE to be copied', async () => {
-    expect(await run('WITH a AS NOT MATERIALIZED (SELECT 1) SELECT * FROM a')).toBe('SQL_GUARD_REJECTED');
-    expect(await run('WITH a AS MATERIALIZED (SELECT 1) SELECT * FROM a')).toContain('MATERIALIZED');
-  });
-
-  it('accepts ordinary layering', async () => {
-    for (const sql of [chain('subquery', 3, 4), chain('cte', 3, 4), nest(3, (e) => `(${e}) BETWEEN false AND true`)]) {
-      expect(await run(sql)).toContain('gk_guarded');
-    }
-  });
-});
-
-describe('statement-wide caps', () => {
-  const tables = (n: number) => Array.from({ length: n }, (_, i) => `orders o${i}`);
-
-  it.each([
-    ['a list', (n: number) => `SELECT 1 FROM ${tables(n).join(', ')}`],
-    ['joins', (n: number) => `SELECT 1 FROM ${tables(n).join(' CROSS JOIN ')}`],
-    ['subqueries', (n: number) => `SELECT 1 FROM ${tables(n - 2).join(', ')}, (SELECT 1 FROM orders) s`],
-    ['sublinks', (n: number) => `SELECT (SELECT 1 FROM orders LIMIT 1) FROM ${tables(n - 1).join(', ')}`],
-    [
-      'CTE references',
-      (n: number) => `WITH c AS (SELECT 1 FROM orders) SELECT 1 FROM ${Array.from({ length: n - 1 }, (_, i) => `c c${i}`).join(', ')}`,
-    ],
-  ])('caps FROM entries, counted across %s', async (_label, sql) => {
-    expect(await run(sql(MAX_FROM_ITEMS))).toContain('gk_guarded');
-    expect(await run(sql(MAX_FROM_ITEMS + 1))).toBe('SQL_GUARD_REJECTED');
-  });
-
-  it('caps CTEs, also when they are spread over subqueries', async () => {
-    const ctes = (n: number) => Array.from({ length: n }, (_, i) => `c${i} AS (SELECT 1)`).join(', ');
-    expect(await run(`WITH ${ctes(MAX_CTES)} SELECT 1`)).toContain('gk_guarded');
-    expect(await run(`WITH ${ctes(MAX_CTES + 1)} SELECT 1`)).toBe('SQL_GUARD_REJECTED');
-    expect(await run(`WITH ${ctes(MAX_CTES)} SELECT * FROM (WITH z AS (SELECT 1) SELECT 1) s`)).toBe(
-      'SQL_GUARD_REJECTED',
-    );
-  });
-
-  it('caps SELECTs, set operation arms included', async () => {
-    // The set operations themselves are SELECT nodes too: n arms make 2n - 1.
-    const arms = (n: number) => Array<string>(n).fill('SELECT 1').join(' UNION ALL ');
-    expect(await run(arms(MAX_SELECTS / 2))).toContain('gk_guarded');
-    expect(await run(arms(MAX_SELECTS / 2 + 1))).toBe('SQL_GUARD_REJECTED');
-  });
-});
-
-describe('result column cap', () => {
-  const columns = (n: number) => Array.from({ length: n }, (_, i) => `1 AS c${i}`).join(', ');
-  // customers 5, orders 6
-  const customers = (n: number) => Array.from({ length: n }, (_, i) => `customers c${i}`).join(', ');
-
-  it('counts written columns', async () => {
-    expect(await run(`SELECT ${columns(MAX_COLUMNS)}`)).toContain('gk_guarded');
-    expect(await run(`SELECT ${columns(MAX_COLUMNS + 1)}`)).toBe('SQL_GUARD_REJECTED');
-  });
-
-  it.each([
-    `SELECT * FROM ${customers(12)}, orders o`,
-    `SELECT * FROM ${Array.from({ length: 11 }, (_, i) => `orders o${i}`).join(', ')}`,
-    'SELECT *, * , *, *, *, *, *, *, *, *, *, *, * FROM customers',
-    'SELECT c.*, c.*, c.*, c.*, c.*, c.*, c.*, c.*, c.*, c.*, c.*, c.*, c.* FROM customers c',
-    `SELECT j.*, j.*, j.*, j.*, j.*, j.* FROM (orders CROSS JOIN customers) AS j`,
-    `SELECT * FROM (SELECT ${columns(33)}) a, (SELECT ${columns(32)}) b`,
-    `WITH w AS (SELECT ${columns(33)}) SELECT * FROM w x, w y`,
-    `SELECT (SELECT 1), s.*, s.* FROM (SELECT ${columns(32)}) s`,
-  ])('counts what * expands to: %s', async (sql) => {
-    expect(await run(sql)).toBe('SQL_GUARD_REJECTED');
-  });
-
-  it('accepts * up to the cap', async () => {
-    expect(await run(`SELECT * FROM (SELECT ${columns(32)}) a, (SELECT ${columns(32)}) b`)).toContain('gk_guarded');
-    expect(await run('SELECT c.*, o.*, c.id FROM customers c JOIN orders o ON o.customer_id = c.id')).toContain('gk_guarded');
-  });
-});
-
-describe('system columns and regular expressions', () => {
-  rejects([
-    ...['tableoid', 'ctid', 'xmin', 'xmax', 'cmin', 'cmax'].flatMap((name) => [
-      `SELECT ${name} FROM orders`,
-      `SELECT o.${name} FROM orders o`,
-    ]),
-    "SELECT id FROM orders WHERE tableoid = '1'",
-    'SELECT id FROM orders ORDER BY ctid',
-    'SELECT id FROM orders ORDER BY xmin::text',
-    'SELECT count(*) FROM orders GROUP BY xmin',
-    'SELECT id AS xmin FROM orders WHERE xmin IS NULL',
-    'SELECT * FROM orders a JOIN orders b USING (xmin)',
-    "SELECT substring(name, '(x+)+y') FROM customers",
-    "SELECT substring(name from '(x+)+y') FROM customers",
-    'SELECT substring(name, $1) FROM customers',
-    "SELECT substring(name from 'a#\"b#\"c' for '#') FROM customers",
-    "SELECT substring(name similar 'a' escape '#') FROM customers",
-    'SELECT substring(name from 1 for id) FROM customers',
-    'SELECT substring(name) FROM customers',
-  ]);
-
-  it('keeps output aliases and positional substring', async () => {
-    for (const sql of [
-      'SELECT id AS xmin FROM orders ORDER BY xmin',
-      'SELECT id AS ctid FROM orders',
-      'SELECT substring(name, 1), substring(name, 1, 2), substring(name from 0 for 3) FROM customers',
-      'SELECT substr(name, 1, 2) FROM customers',
-    ]) {
-      expect(await run(sql), sql).toContain('gk_guarded');
-    }
-  });
-});
-
-describe('size bounds', () => {
-  it('rejects deep nesting, and keeps working afterwards', async () => {
-    const nested = (levels: number) => `SELECT ${'abs('.repeat(levels)}1${')'.repeat(levels)}`;
-    expect(await run(nested(MAX_DEPTH))).toBe('SQL_GUARD_REJECTED');
-    expect(await run(nested(10))).toContain('abs(');
-    expect(await run(`SELECT ${'('.repeat(50_000)}1${')'.repeat(50_000)}`)).toBe('SQL_GUARD_REJECTED');
+  it('depth, and keeps working after very deep input', async () => {
+    await bound(MAX_DEPTH - 1, (n) => `SELECT ${'NOT '.repeat(n)}true`);
+    expect(await run(`SELECT ${'('.repeat(50_000)}1${')'.repeat(50_000)}`)).toBe(REJECTED);
     expect(await run('SELECT 1')).toContain('SELECT 1');
   });
 
-  it('rejects a very large tree', async () => {
-    expect(await run(`SELECT ${'1,'.repeat(3000)}1`)).toBe('SQL_GUARD_REJECTED');
+  it('result columns, as written', async () => {
+    await bound(MAX_COLUMNS, (n) => `SELECT ${times(n, (i) => `1 AS c${i}`).join(', ')}`);
   });
+
+  it('result columns, with * expanded', async () => {
+    const tables = 'customers c JOIN orders o ON o.customer_id = c.id';
+    // customers 5 and orders 6.
+    await bound(MAX_COLUMNS - 11, (n) => `SELECT *, ${times(n, (i) => `c.id AS a${i}`).join(', ')} FROM ${tables}`);
+    await bound(MAX_COLUMNS - 6, (n) => `SELECT o.*, ${times(n, (i) => `c.id AS a${i}`).join(', ')} FROM ${tables}`);
+    for (const sql of ['SELECT c.*, c.*, c.*, c.*, c.* FROM customers c', 'SELECT *, *, *, * FROM orders']) {
+      expect(await run(sql)).toBe(REJECTED);
+    }
+  });
+
+  it('GROUP BY and ORDER BY entries', async () => {
+    await bound(MAX_COLUMNS, (n) => `SELECT count(*) FROM orders GROUP BY ${times(n, () => 'id').join(', ')}`);
+    await bound(MAX_COLUMNS, (n) => `SELECT id FROM orders ORDER BY ${times(n, () => 'id').join(', ')}`);
+  });
+
+  it('IN list', async () => {
+    await bound(MAX_IN_ITEMS, (n) => `SELECT id FROM orders WHERE id IN (${times(n, (i) => i).join(', ')})`);
+  });
+
+  it('coalesce arguments and CASE branches', async () => {
+    await bound(MAX_ARGS, (n) => `SELECT coalesce(${times(n, () => 'memo').join(', ')}) FROM orders`);
+    await bound(MAX_ARGS, (n) => `SELECT CASE ${times(n, () => 'WHEN true THEN 1').join(' ')} END`);
+  });
+
+  it('string literal length', async () => {
+    await bound(MAX_STRING_CHARS, (n) => `SELECT '${'a'.repeat(n)}'`);
+  });
+
+  it('multiplications, divisions and remainders', async () => {
+    for (const operator of ['*', '/', '%']) {
+      await bound(MAX_PRODUCT_OPERATORS, (n) => `SELECT id${` ${operator} 2`.repeat(n)} FROM orders`);
+    }
+    // Over the whole statement, not per expression.
+    await bound(MAX_PRODUCT_OPERATORS, (n) => `SELECT ${times(n, (i) => `id * 2 AS c${i}`).join(', ')} FROM orders`);
+  });
+
+  it('additions and subtractions, unary ones included', async () => {
+    await bound(MAX_SUM_OPERATORS, (n) => `SELECT id${' + 1'.repeat(n)} FROM orders`);
+    await bound(MAX_SUM_OPERATORS, (n) => `SELECT id${' - 1'.repeat(n)} FROM orders`);
+    await bound(MAX_SUM_OPERATORS, (n) => `SELECT ${times(n, (i) => `- id AS c${i}`).join(', ')} FROM orders`);
+  });
+
+  it('LIKE pattern length', async () => {
+    await bound(MAX_LIKE_PATTERN_CHARS, (n) => `SELECT id FROM orders WHERE memo LIKE '${'%'.repeat(n)}'`);
+  });
+
+  it('LIKE operators', async () => {
+    await bound(MAX_LIKE_OPERATORS, (n) => `SELECT id FROM orders WHERE ${times(n, () => "memo ILIKE 'a%'").join(' OR ')}`);
+  });
+
+  // Written out: raising the cap raises what one row can copy.
+  rejects(
+    ['lower(name)', 'name::text'].map((call) => `SELECT ${times(9, (i) => `${call} AS c${i}`).join(', ')} FROM customers`),
+  );
+
+  it('aggregate calls, over the whole statement', async () => {
+    await bound(MAX_AGGREGATE_CALLS, (n) => `SELECT ${times(n, (i) => `count(DISTINCT coalesce(memo, '${i}')) AS c${i}`).join(', ')} FROM orders`);
+    await bound(MAX_AGGREGATE_CALLS, (n) => `SELECT 1 FROM orders HAVING ${times(n, () => 'max(id) > 0').join(' AND ')}`);
+  });
+
+  // Each cast from text reads the whole value into a new copy.
+  it('casts from a text value count with the scalar calls', async () => {
+    const forms = [
+      'memo::int IS NULL', 'memo::int2 IS NULL', 'memo::int8 IS NULL', 'memo::bool', 'memo::date IS NULL',
+      'memo::timestamp IS NULL', 'CAST(memo AS timestamptz) IS NULL', "coalesce(memo, '1')::int > 0",
+    ];
+    for (const form of [...forms, ...["lower(memo) = 'x'"]]) {
+      await bound(MAX_SCALAR_CALLS, (n) => `SELECT id FROM orders WHERE ${times(n, () => form).join(' AND ')}`);
+    }
+    await bound(MAX_SCALAR_CALLS, (n) => `SELECT id FROM orders WHERE ${times(n, (i) => forms[i % forms.length]!).join(' AND ')}`);
+  });
+
+  it('casts of numbers and times to text count with the scalar calls', async () => {
+    for (const form of ["id::text = '1'", "CAST(ordered_at AS text) <> ''"]) {
+      await bound(MAX_SCALAR_CALLS, (n) => `SELECT id FROM orders WHERE ${times(n, () => form).join(' AND ')}`);
+    }
+  });
+
+  it('does not count casts of literals, parameters and numbers', async () => {
+    const forms = ["'1'::int > 0", "$1::int8 > 0", "date '2026-01-01' IS NULL", 'amount_cents::numeric > 0'];
+    expect(await run(`SELECT id FROM orders WHERE ${times(20, (i) => forms[i % forms.length]!).join(' AND ')}`, 1)).toContain(
+      'gk_guarded',
+    );
+  });
+
+  it('scalar function calls and casts to text, together', async () => {
+    const calls = ["lower(memo) = 'x'", "upper(memo) = 'x'", 'length(memo) > 1', "date_trunc('day', ordered_at) IS NULL"];
+    const casts = ["memo::text = 'x'", "CAST(memo AS text) = 'x'", "memo::pg_catalog.text = 'x'"];
+    for (const forms of [calls, casts, [...calls, ...casts]]) {
+      await bound(MAX_SCALAR_CALLS, (n) => `SELECT id FROM orders WHERE ${times(n, (i) => forms[i % forms.length]!).join(' AND ')}`);
+    }
+  });
+
+  rejects([
+    // A pattern whose length the guard cannot see.
+    ['SELECT id FROM orders WHERE memo LIKE $1', 1],
+    'SELECT id FROM orders WHERE memo LIKE status',
+    "SELECT id FROM orders WHERE memo LIKE lower('A%')",
+    // Each level of BETWEEN copies its left operand.
+    'SELECT id FROM orders WHERE (id BETWEEN 1 AND 2) BETWEEN false AND true',
+    'SELECT id FROM orders WHERE (id NOT BETWEEN 1 AND 2) NOT BETWEEN false AND true',
+    'SELECT id FROM orders WHERE id BETWEEN 1 AND (CASE WHEN id BETWEEN 1 AND 2 THEN 3 END)',
+    'SELECT id FROM orders WHERE (id IN (1, 2)) IN (true, false)',
+    'SELECT id FROM orders WHERE (id IN (1, 2)) BETWEEN false AND true',
+    "SELECT id FROM orders WHERE (memo LIKE 'a%') IN (true, false)",
+    "SELECT id FROM orders WHERE (memo LIKE 'a%') BETWEEN false AND true",
+    // An item computed from a row would evaluate the left operand once per item.
+    'SELECT id FROM orders WHERE lower(memo) IN (status, memo)',
+    'SELECT id FROM orders WHERE id IN (1, id)',
+  ]);
+});
+
+// A hash aggregate checks work_mem when it creates a group; a text minimum or maximum grows
+// afterwards, to groups times cell size.
+describe('no minimum or maximum of text', () => {
+  const joined =
+    'customers c JOIN orders o ON o.customer_id = c.id JOIN support_metrics s ON s.customer_id = c.id';
+
+  it('review B1: one large cell kept once for every group', async () => {
+    expect(await run(`SELECT s.id FROM ${joined} GROUP BY s.id HAVING max(c.notes)>'b'`)).toBe(REJECTED);
+  });
+
+  it('review B1: the same with ten terms, which ran the backend out of memory', async () => {
+    const terms = times(10, (i) => `max(coalesce(c.notes,'${i}'))>'b'`).join(' AND ');
+    expect(await run(`SELECT s.id FROM ${joined} GROUP BY s.id HAVING ${terms}`)).toBe(REJECTED);
+  });
+
+  rejects(
+    [
+      'max(memo)', 'min(memo)', 'max(lower(memo))', "max(coalesce(memo, ''))", "min(nullif(memo, 'x'))",
+      'max(CASE WHEN true THEN memo END)', 'max(id::text)', 'max(ordered_at::text)', "max('a')", 'max($1)',
+    ].map((expression): Case => [`SELECT ${expression} FROM orders`, expression.includes('$1') ? 1 : 0]),
+  );
+
+  accepts(['SELECT status, max(id), min(amount_cents), max(ordered_at), max(length(memo)), min(memo::int) FROM orders GROUP BY status']);
+});
+
+// A sort under the outer LIMIT keeps its top rows in memory whatever their size.
+describe('no new text copies in the rows of a sorted statement', () => {
+  rejects([
+    'SELECT lower(name) FROM customers ORDER BY id',
+    'SELECT upper(name) AS n FROM customers ORDER BY n',
+    'SELECT id FROM customers ORDER BY lower(name)',
+    "SELECT coalesce(lower(notes), '') FROM customers ORDER BY 1",
+    'SELECT length(upper(name)) FROM customers ORDER BY id',
+    "SELECT CASE WHEN lower(name) = 'x' THEN 1 END FROM customers ORDER BY id",
+    'SELECT count(DISTINCT lower(name)) FROM customers ORDER BY 1',
+    'SELECT lower(name) AS n, count(*) FROM customers GROUP BY n ORDER BY count(*)',
+    'SELECT lower(name) FROM customers ORDER BY id LIMIT 5',
+    // Not selected, and still carried into the sort.
+    'SELECT count(*) FROM customers GROUP BY lower(name) ORDER BY 1',
+    'SELECT id FROM customers GROUP BY id, upper(name) ORDER BY id',
+  ]);
+
+  accepts([
+    'SELECT lower(name), upper(name) FROM customers',
+    'SELECT count(*) FROM customers GROUP BY lower(name)',
+    "SELECT name FROM customers WHERE lower(name) = 'x' ORDER BY name",
+    "SELECT region FROM customers GROUP BY region HAVING upper(region) <> 'X' ORDER BY region",
+    'SELECT name, length(notes), notes::text FROM customers ORDER BY name',
+    'SELECT c.id FROM customers c JOIN orders o ON o.customer_id = c.id AND lower(o.memo) <> c.name ORDER BY c.id',
+  ]);
 });
 
 describe('allowed queries', () => {
-  it.each([
+  accepts([
     'SELECT 1',
     'SELECT * FROM analytics.customers',
     'SELECT * FROM orders',
     'TABLE analytics.daily_revenue',
-    'SELECT c.name, o.amount_cents FROM analytics.customers c JOIN analytics.orders AS o ON o.customer_id = c.id',
-    'SELECT * FROM orders LEFT JOIN customers USING (id)',
-    'SELECT analytics.orders.id FROM analytics.orders',
     'SELECT o.*, count(*) FROM orders o GROUP BY o.id',
     'SELECT status, count(*), sum(amount_cents), avg(amount_cents), min(id), max(id) FROM orders GROUP BY status HAVING count(*) > 1 ORDER BY 2 DESC NULLS LAST LIMIT 3 OFFSET 1',
+    'SELECT sum(amount_cents) / 100 AS total, max(ordered_at), min(id), count(DISTINCT memo) FROM orders',
     'SELECT count(DISTINCT customer_id) FILTER (WHERE amount_cents > 0) FROM orders',
-    'SELECT DISTINCT region FROM customers',
-    'SELECT DISTINCT ON (region) region, name FROM customers ORDER BY region',
-    "SELECT lower(name), upper(name), length(name), trim(both ' ' from name), substring(name from 1 for 2), position('a' in name), extract(year from signed_up) FROM customers",
-    "SELECT coalesce(memo, ''), nullif(status, 'x'), greatest(1, 2), least(1, 2), abs(-1), round(1.5), CASE WHEN id > 1 THEN 'a' ELSE 'b' END FROM orders",
-    "SELECT * FROM orders WHERE status IN ('paid', 'open') AND memo LIKE 'a%' AND memo NOT ILIKE 'b%' AND id BETWEEN 1 AND 500 AND memo IS NOT NULL AND (id > 1) IS TRUE AND id IS DISTINCT FROM 3",
-    "SELECT id::text, CAST(amount_cents AS numeric) * 2 / 100 % 7, ordered_at::date FROM orders WHERE ordered_at > date '2026-01-01' - interval '1 day'",
-    'SELECT * FROM customers WHERE id IN (SELECT customer_id FROM orders) AND EXISTS (SELECT 1 FROM orders) AND id = ANY (SELECT customer_id FROM orders)',
-    'WITH big AS (SELECT * FROM orders WHERE amount_cents > 100), top AS (SELECT * FROM big) SELECT * FROM top',
-    'WITH orders AS (SELECT * FROM orders) SELECT * FROM orders',
-    'WITH x AS (SELECT 1) SELECT * FROM (SELECT * FROM x) AS s',
-    'SELECT id FROM customers UNION ALL SELECT id FROM orders INTERSECT SELECT id FROM orders EXCEPT SELECT 1',
-    'SELECT * FROM customers c, LATERAL (SELECT * FROM orders o WHERE o.customer_id = c.id) AS s',
+    'SELECT DISTINCT region FROM customers ORDER BY region',
+    'SELECT lower(name), upper(name), length(name), coalesce(notes, name, \'\') FROM customers',
+    "SELECT date_trunc('month', ordered_at) AS month, sum(amount_cents) FROM orders GROUP BY month ORDER BY month",
+    "SELECT date_trunc('day', signed_up)::date FROM customers",
+    "SELECT id FROM orders WHERE ordered_at > date '2026-01-01' - interval '1 day'",
+    "SELECT id FROM orders WHERE ordered_at - ordered_at < '1 day'::interval",
+    "SELECT CASE WHEN amount_cents > 100 THEN 'big' ELSE 'small' END, CASE WHEN id > 1 THEN id END FROM orders",
+    "SELECT id FROM orders WHERE status IN ('paid', 'open') AND memo LIKE 'a%' AND memo NOT ILIKE 'b%'",
+    'SELECT id FROM orders WHERE id BETWEEN 1 AND 500 AND memo IS NOT NULL AND NOT (id > 3 OR amount_cents IS NULL)',
+    'SELECT id::text, amount_cents::numeric, ordered_at::date FROM orders',
+    ['SELECT id FROM orders WHERE status = $1 AND id IN ($2, $3::int) AND ordered_at BETWEEN $4 AND $5', 5],
+    ['SELECT id FROM orders ORDER BY id LIMIT $1 OFFSET $2::int', 2],
+    'SELECT id FROM orders LIMIT ALL',
+    'SELECT id FROM orders FETCH FIRST ROW ONLY',
     'SELECT 1;',
     "SELECT 'a;b -- c'",
-  ])('accepts: %s', async (sql) => {
-    expect(await run(sql)).toContain('AS gk_guarded LIMIT 51');
-  });
+  ]);
+
+  rejects([
+    'SELECT id FROM orders LIMIT 1 + 1',
+    'SELECT id FROM orders LIMIT length(memo)',
+    'SELECT id FROM orders OFFSET id',
+    'SELECT FROM orders WHERE',
+  ]);
 
   it('wraps the statement so that a trailing comment or semicolon cannot escape the limit', async () => {
     const wrapped = (body: string) => `SELECT * FROM (\n${body}\n) AS gk_guarded LIMIT 8`;
@@ -418,5 +761,6 @@ describe('allowed queries', () => {
     expect(await run('SELECT 1; -- note', 0, 7)).toBe(wrapped('SELECT 1'));
     // Offsets are in bytes, not characters.
     expect(await run("SELECT 'é€😀' ; -- é", 0, 7)).toBe(wrapped("SELECT 'é€😀' "));
+    expect(await run("SELECT 'é€😀', 1.5", 0, 7)).toBe(wrapped("SELECT 'é€😀', 1.5"));
   });
 });

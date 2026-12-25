@@ -41,7 +41,7 @@ The mark in a row applies to every package entry under that license.
 | --- | --- | --- | --- |
 | MIT | 254 | Permissive | REUSE |
 | Apache-2.0 | 24 | Permissive | REUSE |
-| MPL-2.0 | 12 | **Weak copyleft, not permissive. Flagged.** | REUSE (proposal, see [Flagged: MPL-2.0](#flagged-mpl-20)) |
+| MPL-2.0 | 12 | **Weak copyleft, not permissive. Flagged.** | REUSE (approved by the Overlord, see [Flagged: MPL-2.0](#flagged-mpl-20)) |
 | ISC | 10 | Permissive | REUSE |
 | BSD-2-Clause | 5 | Permissive | REUSE |
 | BSD-3-Clause | 3 | Permissive | REUSE |
@@ -54,7 +54,7 @@ The mark in a row applies to every package entry under that license.
 - `lightningcss` 1.33.0 and its 11 platform packages (`lightningcss-*`).
 - Path: `vitest` needs `vite` (peer dependency, installed by npm), and `vite` depends on `lightningcss`.
 - Use: development only, unmodified, not distributed with the gateway. MPL-2.0 obligations are per file and apply when covered files are distributed, modified or not.
-- Mark: REUSE (proposal, needs Overlord confirmation). Any distribution of `node_modules` or bundling of these files must revisit this.
+- Mark: REUSE. **Approved by the Overlord** for development-only, unmodified use. Any distribution of `node_modules` or bundling of these files must revisit this.
 
 ### Added with `pg` and `@types/pg`
 
