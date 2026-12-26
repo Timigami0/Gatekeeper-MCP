@@ -35,6 +35,7 @@ const BEGIN_READ_ONLY = [
   'SET LOCAL standard_conforming_strings = on',
   "SET LOCAL work_mem = '4MB'",
   'SET LOCAL max_parallel_workers_per_gather = 0',
+  'SET LOCAL enable_hashjoin = off',
   // Takes the snapshot. Until then, SET TRANSACTION READ WRITE would still be accepted.
   'SELECT 1',
 ];
@@ -44,6 +45,27 @@ const BEGIN_READ_ONLY = [
 const ENDS_TRANSACTION = new Set(['COMMIT', 'ROLLBACK', 'PREPARE']);
 
 const CONNECT_TIMEOUT_MS = 5000;
+
+/** Analytics sessions at once: each can use much memory, so there are few (see deploy/). */
+export const ANALYTICS_POOL_MAX = 2;
+/**
+ * The longest a request waits for one of them, and the longest a new connection may take.
+ * Above the 3 s statement_timeout, so that a request queued behind one slow statement runs.
+ */
+export const ANALYTICS_WAIT_TIMEOUT_MS = 5000;
+export const ANALYTICS_IDLE_TIMEOUT_MS = 10_000;
+
+// What pg-pool says when a queued request runs out of time. It sets no code.
+const QUEUE_TIMEOUT_MESSAGE = 'timeout exceeded when trying to connect';
+
+async function checkOut(pool: pg.Pool): Promise<pg.PoolClient> {
+  try {
+    return await pool.connect();
+  } catch (error) {
+    if ((error as Error).message !== QUEUE_TIMEOUT_MESSAGE) throw error;
+    throw Object.assign(new Error('no analytics connection became free in time'), { code: 'POOL_LIMIT' });
+  }
+}
 
 /**
  * The most one read-only transaction may receive from the server. The row and byte caps of
@@ -65,11 +87,11 @@ const ANALYTICS_TYPES: pg.CustomTypesConfig = {
     TEXT_TYPES.has(oid) ? (value: string) => value : pg.types.getTypeParser(oid, format as 'text')) as typeof pg.types.getTypeParser,
 };
 
-function createPool(connectionString: string, config: Config, logger: Logger, types?: pg.CustomTypesConfig): pg.Pool {
+function createPool(connectionString: string, config: Config, logger: Logger, limits: pg.PoolConfig = {}): pg.Pool {
   const pool = new pg.Pool({
     connectionString,
-    ...(types === undefined ? {} : { types }),
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+    ...limits,
     // The driver does not use TLS unless told to. An sslmode in the URL takes precedence.
     ...(config.isDevelopment ? {} : { ssl: { rejectUnauthorized: true } }),
   });
@@ -81,7 +103,7 @@ function createPool(connectionString: string, config: Config, logger: Logger, ty
 function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
   return {
     async readOnly(work) {
-      const client = await pool.connect();
+      const client = await checkOut(pool);
       // The server can end a checked-out session (idle in transaction) between queries.
       const onError = (error: Error) => logConnectionError(logger, 'database connection failed', error);
       client.on('error', onError);
@@ -158,7 +180,13 @@ function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
 }
 
 export function createPools(config: Config, logger: Logger): Pools {
-  const analytics = analyticsDb(createPool(config.analyticsDatabaseUrl, config, logger, ANALYTICS_TYPES), logger);
+  const analyticsPool = createPool(config.analyticsDatabaseUrl, config, logger, {
+    types: ANALYTICS_TYPES,
+    max: ANALYTICS_POOL_MAX,
+    connectionTimeoutMillis: ANALYTICS_WAIT_TIMEOUT_MS,
+    idleTimeoutMillis: ANALYTICS_IDLE_TIMEOUT_MS,
+  });
+  const analytics = analyticsDb(analyticsPool, logger);
   const app = createPool(config.appDatabaseUrl, config, logger);
   return {
     analytics,

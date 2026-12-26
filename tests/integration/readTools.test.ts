@@ -191,15 +191,36 @@ describe('below the guard', () => {
                 current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock,
                 current_setting('search_path') AS path, current_setting('work_mem') AS mem,
                 current_setting('max_parallel_workers_per_gather') AS workers,
-                current_setting('temp_file_limit') AS temp`),
+                current_setting('temp_file_limit') AS temp, current_setting('enable_hashjoin') AS hashjoin`),
     );
     expect(settings.rows).toEqual([
-      { role: 'gatekeeper_ro', ro: 'on', statement: '3s', lock: '1s', path: 'analytics', mem: '4MB', workers: '0', temp: '16MB' },
+      { role: 'gatekeeper_ro', ro: 'on', statement: '3s', lock: '1s', path: 'analytics', mem: '4MB', workers: '0', temp: '16MB', hashjoin: 'off' },
     ]);
     const run = (sql: string) => sqlstate(pools.analytics.readOnly((q) => q(sql)));
     expect(await run('DELETE FROM analytics.orders')).toBe('25006');
     expect(await run('SELECT pg_sleep(10)')).toBe('42501');
     expect(await run('SELECT * FROM pg_authid')).toBe('42501');
+  });
+});
+
+// Both places set it, so each is checked without the other.
+describe('enable_hashjoin', () => {
+  const SHOW = "SELECT current_setting('enable_hashjoin') AS v";
+
+  it('is off in a session of gatekeeper_ro from its start, without the gateway', async () => {
+    const connectionString = gatewayEnv()['ANALYTICS_DATABASE_URL']!;
+    expect((await withClient({ connectionString }, (c) => c.query(SHOW))).rows).toEqual([{ v: 'off' }]);
+  });
+
+  it('is set off again in every read-only transaction, whatever the role default says', async () => {
+    await admin('ALTER ROLE gatekeeper_ro SET enable_hashjoin = on');
+    const own = createPools(loadConfig(gatewayEnv()), logger);
+    try {
+      expect((await own.analytics.readOnly((q) => q(SHOW))).rows).toEqual([{ v: 'off' }]);
+    } finally {
+      await own.end();
+      await admin('ALTER ROLE gatekeeper_ro SET enable_hashjoin = off');
+    }
   });
 });
 

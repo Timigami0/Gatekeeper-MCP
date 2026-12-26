@@ -9,9 +9,10 @@ import { createPools, type Pools } from '../../src/db/pools.js';
 import { createLogger } from '../../src/log/logger.js';
 import { guardSql } from '../../src/policy/sqlGuard.js';
 import { dbQueryReadonly } from '../../src/tools/dbQueryReadonly.js';
+import { DUPLICATED_HEAVY_JOIN, SORT_WITH_LARGE_LIMIT } from '../fixtures/pocs.js';
 import { generator } from '../fixtures/sqlFuzz.js';
 import { gatewayEnv, prepareDatabase } from './gateway.js';
-import { connection, resetCluster, withClient } from './helpers.js';
+import { connection, resetCluster, sqlstate, withClient } from './helpers.js';
 
 /** statement_timeout is 3 s; the rest is the transaction around the statement. */
 const LIMIT_MS = 3500;
@@ -137,7 +138,8 @@ async function measured(sql: string) {
     const result = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, own.analytics, logger);
     clearInterval(sampler);
     const [content] = result.content as { text: string }[];
-    return { sql, peak: Math.max(peak, peakMb(pid)), outcome: result.isError === true ? content!.text : 'rows' };
+    const outcome = result.isError === true ? `${content!.text} ${logged[0]?.data?.code ?? ''}`.trim() : 'rows';
+    return { sql, peak: Math.max(peak, peakMb(pid)), outcome };
   } finally {
     await own.end();
   }
@@ -198,5 +200,91 @@ describe('backend memory with a skewed key and a large cell', () => {
       `SELECT id FROM customers WHERE id = 1 AND ${Array.from({ length: n }, () => 'notes::int<=notes::int').join(' AND ')}`;
     // 59 pairs reached 1154 MB; 4 pairs are as many casts as are accepted.
     await measure([casts(59), casts(4)]);
+  });
+});
+
+/** The size the last review ran out of memory with: 800 orders and 800 tickets of one customer. */
+const REVIEWED = 800;
+/** With this key a hash join keeps every row in memory instead of hitting temp_file_limit. */
+const CUSTOMER = 3;
+
+describe('the two queries of the last review, on their data', () => {
+  beforeAll(async () => {
+    await withClient(connection('gatekeeper_analytics'), (admin) =>
+      admin.query(
+        `TRUNCATE analytics.orders, analytics.support_metrics;
+         UPDATE analytics.customers SET notes = 'n';
+         INSERT INTO analytics.orders (id, customer_id, status, amount_cents, memo, ordered_at)
+         SELECT g, ${CUSTOMER}, 'load', g, repeat(md5(g::text), 58), now() FROM generate_series(1, ${REVIEWED}) g;
+         INSERT INTO analytics.support_metrics (id, customer_id, subject, comment, response_minutes, recorded_at)
+         SELECT g, ${CUSTOMER}, 'load', repeat(md5(g::text), 58), g, now() FROM generate_series(1, ${REVIEWED}) g;
+         -- Matches for d.order_count = o.customer_id and for d.region = c.region.
+         INSERT INTO analytics.daily_revenue (day, region, revenue_cents, order_count)
+         SELECT date '2000-01-01' + g, 'emea', 0, ${CUSTOMER} FROM generate_series(1, 5000) g;
+         ANALYZE analytics.customers; ANALYZE analytics.orders; ANALYZE analytics.support_metrics;
+         ANALYZE analytics.daily_revenue`,
+      ),
+    );
+  });
+
+  it('are refused by the guard before the server sees them', async () => {
+    for (const sql of [SORT_WITH_LARGE_LIMIT, DUPLICATED_HEAVY_JOIN]) {
+      logged = [];
+      const result = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, pools.analytics, logger);
+      expect(result).toMatchObject({ isError: true, content: [{ text: '{"code":"SQL_GUARD_REJECTED"}' }] });
+      expect(logged).toEqual([]);
+    }
+  });
+
+  it('are not planned as a hash join, even past the guard', async () => {
+    const plan = (prepare: string[]) =>
+      pools.analytics.readOnly(async (q) => {
+        for (const statement of prepare) await q(statement);
+        const result = await q<{ 'QUERY PLAN': string }>(`EXPLAIN (COSTS OFF) ${DUPLICATED_HEAVY_JOIN}`);
+        return result.rows.map((row) => row['QUERY PLAN']).join('\n');
+      });
+    expect(await plan([])).not.toContain('Hash Join');
+    // Positive control: with the setting on, the other two tables are joined and then hashed.
+    expect(await plan(['SET LOCAL enable_hashjoin = on'])).toMatch(/Hash Join[^]*->  Hash\n +->  (Nested Loop|Merge Join)/);
+  });
+
+  it('stay small past the guard too, with the role settings', { timeout: 60_000 }, async () => {
+    for (const sql of [DUPLICATED_HEAVY_JOIN, SORT_WITH_LARGE_LIMIT]) {
+      const own = createPools(loadConfig(gatewayEnv()), logger);
+      try {
+        const pid = (await own.analytics.readOnly((q) => q<{ pid: number }>('SELECT pg_backend_pid() AS pid'))).rows[0]!.pid;
+        let peak = 0;
+        const sampler = setInterval(() => (peak = Math.max(peak, peakMb(pid))), 5);
+        const code = await sqlstate(own.analytics.readOnly((q) => q(sql)));
+        clearInterval(sampler);
+        peak = Math.max(peak, peakMb(pid));
+        console.info(`${peak} MB, ${code}, past the guard: ${sql.slice(0, 90)}`);
+        expect(peak).toBeGreaterThan(0);
+        expect(peak).toBeLessThan(PEAK_LIMIT_MB);
+      } finally {
+        await own.end();
+      }
+    }
+  });
+
+  it('stay small in the nearest forms the guard accepts', { timeout: 120_000 }, async () => {
+    const two = 'FROM orders o JOIN support_metrics s ON s.customer_id = o.customer_id';
+    const three = `${two} JOIN customers c ON c.id = s.customer_id`;
+    const counted = 'SELECT count(o.memo) a, count(s.comment) c';
+    const always = 'nullif(o.id,0)=o.id AND nullif(s.id,0)=s.id';
+    await measure([
+      SORT_WITH_LARGE_LIMIT.replace('LIMIT 25000', 'LIMIT 1000'),
+      SORT_WITH_LARGE_LIMIT.replace(' LIMIT 25000', ''),
+      // The always-true conditions of the second query, moved to WHERE where the guard allows them.
+      `${counted} ${two} WHERE ${always}`,
+      `SELECT count(o.memo) a FROM customers c JOIN orders o ON o.customer_id = c.id JOIN daily_revenue d ON d.region = c.region WHERE nullif(o.id,0)=o.id AND nullif(c.id,0)=c.id AND nullif(d.order_count,0)=d.order_count`,
+      `${counted} ${three} WHERE ${always} AND nullif(c.id,0)=c.id`,
+      `${counted} ${three} WHERE ${always} AND o.memo <> s.comment`,
+      `${counted} ${two} WHERE nullif(o.id,0)=s.id`,
+      `${counted} ${two} WHERE o.memo = s.comment AND ${always}`,
+      `SELECT o.memo, s.comment ${three} WHERE ${always} ORDER BY o.id + 0 DESC LIMIT 1000`,
+      `SELECT DISTINCT o.memo, s.comment ${two} WHERE ${always} LIMIT 25000`,
+      `SELECT o.memo, s.comment, count(*) ${two} WHERE ${always} GROUP BY o.memo, s.comment LIMIT 25000`,
+    ]);
   });
 });

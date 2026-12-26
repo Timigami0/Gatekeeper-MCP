@@ -72,6 +72,24 @@ const BAD_FROM: readonly [string, string][] = [
   ['catalog', 'pg_class'],
 ];
 
+/** Conditions between columns, or computed from them: none belongs in ON. */
+const BAD_ON: readonly string[] = [
+  'nullif(o.id, 0) = o.id', 'o.id > c.id', 'c.name <> o.status', 'o.amount_cents + 0 > 1', "lower(o.memo) = 'x'",
+  'o.memo IS NOT NULL', 'c.id = o.customer_id', "o.status IN ('paid')", 'o.id = o.id',
+];
+/** A key of the join sources, and a column pair that is not one. */
+const BAD_KEYS: readonly [string, string][] = [
+  ['o.customer_id = c.id', 'o.id = c.id'],
+  ['c.id = o.customer_id', 'c.id = o.id'],
+  ['s.customer_id = c.id', 's.id = c.id'],
+  ['o.customer_id = c.id', 'o.amount_cents = c.id'],
+];
+/** Above the bound, or not a plain literal, so refused in a sorted statement. */
+const BAD_SORTED_LIMITS: readonly string[] = [
+  'LIMIT 1001', 'LIMIT 25000', 'OFFSET 25000', 'LIMIT 600 OFFSET 600', 'LIMIT 99999999999', 'LIMIT NULL', 'LIMIT ALL',
+  'LIMIT 10::int', 'LIMIT 10 OFFSET $', 'LIMIT $',
+];
+
 export function generator(seed: number): () => FuzzCase {
   const random = prng(seed);
   const int = (n: number) => Math.floor(random() * n);
@@ -151,11 +169,26 @@ export function generator(seed: number): () => FuzzCase {
     if (group !== undefined) targets.push(`${group} AS g`);
     let from = source.from;
     const where = random() < 0.6 ? bool(0) : undefined;
+    const joined = from.includes(' JOIN ');
+    // Comparisons with a literal or parameter may stand beside the key.
+    if (joined && random() < 0.3) {
+      from += ` AND ${pick([
+        () => `c.id > ${int(5)}`,
+        () => `o.amount_cents >= ${int(100)}`,
+        () => `'paid' = o.status`,
+        () => `o.status <> ${param()}`,
+        () => `c.signed_up <= '2026-01-01'::date`,
+      ])()}`;
+    }
     const tail: string[] = [];
     if (group !== undefined) tail.push('GROUP BY g');
     if (random() < 0.3) tail.push(`ORDER BY ${group === undefined && aggregate ? '1' : pick(['1', group ?? 't0'])} DESC`);
-    if (random() < 0.3) tail.push(`LIMIT ${int(50)}`);
-    if (random() < 0.1) tail.push(pick(['-- note', ';']));
+    const sorted = tail.some((part) => part.startsWith('ORDER BY'));
+    if (random() < 0.3) tail.push(`LIMIT ${pick([int(50), int(50), 950])}`);
+    if (random() < 0.1) tail.push(`OFFSET ${int(50)}`);
+    // Without ORDER BY the size of LIMIT does not matter.
+    if (!sorted && !tail.some((part) => part.startsWith('LIMIT')) && random() < 0.1) tail.push('LIMIT 25000');
+    const trailer = random() < 0.1 ? [pick(['-- note', ';'])] : [];
 
     let prefix = '';
     let suffix = '';
@@ -187,6 +220,21 @@ export function generator(seed: number): () => FuzzCase {
         ['whole row', () => targets.push(`${pick(['orders', 'c'])}::text AS w`)],
         ['function', () => targets.push(`repeat(${pick(source.texts)}, 1000000) AS w`)],
         ['from', () => ([bad, from] = pick(BAD_FROM))],
+        ['large sorted limit', () => {
+          const clauses = tail.filter((part) => !/^(LIMIT|OFFSET|ORDER BY)/.test(part));
+          const limit = pick(BAD_SORTED_LIMITS).replace('$', () => param());
+          tail.splice(0, tail.length, ...clauses, 'ORDER BY 1', limit);
+        }],
+        // The two below keep every column in scope, so that only the ON clause is at fault.
+        ['predicate in ON', () => {
+          if (!joined) from = SOURCES[3]!.from;
+          from += ` AND ${pick(BAD_ON)}`;
+        }],
+        ['undeclared join key', () => {
+          if (!joined) from = SOURCES[3]!.from;
+          const [key, other] = pick(BAD_KEYS.filter(([key]) => from.includes(key)));
+          from = from.replace(key, other);
+        }],
       ]);
       bad = mutate[0];
       mutate[1]();
@@ -196,6 +244,7 @@ export function generator(seed: number): () => FuzzCase {
       ...(where === undefined ? [] : [`WHERE ${where}`]),
       // A HAVING or UNION mutation has to come before ORDER BY.
       ...(suffix === '' ? tail : [...(group === undefined ? [] : ['GROUP BY g']), suffix.trim()]),
+      ...trailer,
     ].join(' ');
     const sql = random() < 0.4 ? commented(statement, random) : statement;
     return { sql, params, ...(bad === undefined ? {} : { bad }) };

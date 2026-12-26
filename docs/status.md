@@ -1,17 +1,17 @@
 # Status
 
-**Snapshot (Card 1.3 redesign: BLOCKED)**
+**Snapshot (Card 1.3, pass under the new acceptance rule: REJECTED once, stopped)**
 
 1. Task 0, Card 1.1 (`44b5d30`) and Card 1.2 (`932e191`) are accepted and pushed to `week1/foundation-core`.
-2. **Card 1.3 is BLOCKED (`reject_count` 2 on the redesign).** Two independent reviews rejected the narrowed SQL guard for memory use. Neither found a read outside the four analytics tables or a wide number reaching arithmetic. The branch must not be merged past `932e191`.
-3. The last commit on the branch before the redesign, `b582798`, is an unreviewed backup of the rejected code.
+2. **Card 1.3 is not accepted.** Its latest changes are uncommitted and were rejected by an independent review (`reject_count` 1 for this pass). It was rejected four times before (see [Card 1.3](#card-13-narrowed-sql-guard)). The branch must not be merged past `932e191`.
+3. `b582798` (first design) and `b4617c8` (rejected redesign) are pushed backups of rejected code, not to be merged.
 4. Card 2.1 is not started. Nothing is merged or deployed.
 
 ## Current state
 
 - Phase: Week 1 build. The docs were merged into `main` by the Overlord via PR #1 (merge commit `bec39c2`).
-- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 is redesigned and BLOCKED. Cards 2.1 to 4.3 are not started.
-- `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, now 2 (BLOCKED). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
+- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 was rejected again and is stopped for an Overlord decision. Cards 2.1 to 4.3 are not started.
+- `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, then 2 (BLOCKED), reset to 0 by the Overlord for this pass, now 1. The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
 - `scripts/check.sh`: exists since Card 1.1. `CLAUDE.md` section 12 still says it does not.
 - Docs review: Round 3 was **REJECTED** for two files. Round 4 was accepted after a one-line fix (see below).
 
@@ -23,7 +23,10 @@ These are decisions, not proposals.
 - **OP4:** `gatekeeper_approver` gets `SELECT`, `INSERT`, `UPDATE` on `tenant_audit_heads` (for `FOR UPDATE` chain locking) and `INSERT` only on `audit_events` (no `UPDATE`, `DELETE`, or `TRUNCATE`).
 - **DB1:** analytics is shared across tenants for the MVP.
 - **Card 1.3:** unblock it by narrowing the allowed SQL rather than patching the known holes. `reject_count` is reset to 0 for this attempt.
-- **Push cap:** 8 on `origin` `week1/foundation-core`, raised from 6.
+- **Push cap:** 8 on `origin` `week1/foundation-core`, raised from 6. 6 are used; the 6th is the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
+- **Card 1.3 acceptance rule** (`reject_count` reset to 0 for this pass):
+  - `sqlGuard.ts` must block scope escapes outside the four analytics tables, huge-number and timeout calculation blowups, and known structural denial-of-service shapes, both new proofs of concept included.
+  - Arbitrary PostgreSQL planner memory inside a memory-capped analytics database container or process is accepted as a contained infrastructure boundary, provided a runaway query fails cleanly without corrupting data or affecting `gatekeeper_app`.
 - **`lightningcss`** (MPL-2.0, development only, unmodified) is approved.
 - **Deferred:** edits to `CLAUDE.md` section 12 and to `docs/decisions.md`. The stale items are listed below.
 
@@ -190,7 +193,7 @@ SD1 is now resolved (query steps and their results require `read:db`). OP1 is re
 | --- | --- |
 | 1.1 | none open |
 | 1.2 | none open |
-| 1.3 | **BLOCKED**, see [Card 1.3](#card-13-narrowed-sql-guard) |
+| 1.3 | rejected, stopped for an Overlord decision, see [Card 1.3](#card-13-narrowed-sql-guard) |
 | 2.1 | OP10, OQ14, OQ15, OQ16, OQ21, SD2, SD3, DB5 |
 | 2.2 | OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB6 |
 | 2.3 | OP7, OQ15, OQ17, OP11 |
@@ -221,9 +224,29 @@ NOT verified here: `57014`, PostgreSQL 17, Neon or any pooler.
 
 ## Card 1.3: narrowed SQL guard
 
-**Review outcome: BLOCKED. The redesign was REJECTED twice (`reject_count` 2).**
+**Outcome of the current pass: REJECTED (`reject_count` 1). Stopped; the changes are uncommitted.**
 
-### Earlier rejections
+### Rejection 5: review of this pass (open, nothing fixed yet)
+
+The review found the scope, wide-number, F1, F2, `BETWEEN` and pool controls to hold, and the memory-cap test to be sound.
+
+| Finding | Observed | Proposed fix |
+| --- | --- | --- |
+| B1, blocking: text comparison under a linguistic collation is slow on repeated characters and `statement_timeout` does not interrupt it. The guard accepts it, and nothing here requires a collation | `SELECT $1>$2 AS c0, ... c19` with two 2000-character parameters on `en_US.UTF-8`: 24.2 s by the review, 25.5 s reproduced by the orchestrator in `psql`, against a 3 s limit. `ORDER BY memo` reaches the same code. With collation `C`: 11 ms by the review | Require `C` collation for `gatekeeper_analytics`: checked in `db/roles.sql`, set in the compose example, documented, tested |
+| B2, blocking: `deploy/compose.example.yaml` probably cannot start its analytics server | Static Go programs fail under `ulimit -v 524288`; the image is believed to start through one (`gosu`). The image itself was not run | Apply the limit after the change of user |
+
+Minor, also open: F1 sent past the guard reached 873 MB with all rows on customer 5, so the 27 and 30 MB below hold only for the test data; the server briefly held 3 analytics sessions after oversized results; scenario C of the memory-cap test does not assert its kills; 879 MB was confirmed by a reviewer (878 MB); the F2 maximum was 2246 MB under a 2.5 GB address-space limit.
+
+### History: four rejections
+
+| # | Design | Reason |
+| --- | --- | --- |
+| 1 | First, a wide SQL subset | `NOT MATERIALIZED` CTEs exhaust backend memory; row truncation blocks the event loop |
+| 2 | First | A range name reused across nesting hid a heavy subquery (about 2.1 GB); large `numeric` multiplication ran past `statement_timeout` |
+| 3 | Narrowed redesign | `min`/`max` of text with `GROUP BY`; uncounted casts from text; wrong sizing claims |
+| 4 | Narrowed redesign | F1 sort under a large `LIMIT`; F2 hashed join of two tables; F3 understated memory, `BETWEEN` operands counted once |
+
+### Rejections 1 and 2
 
 Two independent reviews `REJECTED` the first design. It allowed a wide SQL subset and predicted how the planner would expand it.
 
@@ -236,7 +259,7 @@ Neither review found a read outside the four analytics tables. Both queries of r
 
 The first version of the redesign checked numeric literals by reading the source text again, which a sign followed by a nested or line comment got past (`-/* /* */ 5 */ 1e65000`). This was found before the independent review. The guard now checks only the value the parser produced, and the fuzzer inserts comments and re-checks parsed values.
 
-### First independent review of the redesign: REJECTED
+### Rejection 3: first independent review of the redesign
 
 The review found no table escape and no wide number reaching arithmetic. Its findings:
 
@@ -249,17 +272,29 @@ The review found no table escape and no wide number reaching arithmetic. Its fin
 
 While fixing B1 the author found a second shape of the same class: a sort under the outer `LIMIT` can keep its top rows regardless of `work_mem`, so `lower` or `upper` with `ORDER BY` reached about 815 MB with a 1 MB cell, when small rows came first. It is refused too. `GROUP BY` expressions are refused with it as a precaution: they reach that sort even when not selected, although the measured case ended on `temp_file_limit` at 39 MB.
 
-### Second independent review of the redesign: REJECTED
+### Rejection 4: second independent review of the redesign
 
-The findings of the first review were confirmed fixed. These are new and **open**: no code was changed after this review. The orchestrator confirmed that the guard accepts F1 and F2; the measurements are the reviewer's.
+The findings of the previous review were confirmed fixed. The measurements below are that reviewer's.
 
-| Finding | Observed by the review | Proposed fix (tried by the review in a copy, not applied) |
+| Finding | Observed by the reviewer | Now |
 | --- | --- | --- |
-| F1, blocking: `ORDER BY` with a large inner `LIMIT` or `OFFSET` keeps that many wide rows in memory, whatever `work_mem` is | 869 MB at `LIMIT 25000` and 1038 MB at `LIMIT 30000`, with 500 orders, 500 tickets and 1856-character text cells; five concurrent calls used 4.3 GB | With `ORDER BY`, allow only small literal `LIMIT` and `OFFSET` |
-| F2, blocking: always-true `ON` conditions make the planner hash a join of two tables on the inner side, which ignores `work_mem` | 1001 MB at 500 by 500 rows; out of memory at 2.2 GB at 800 by 800, not analyzed | `enable_hashjoin = off` in the role settings and `SET LOCAL` |
-| F3, blocking record: [Memory and time](#memory-and-time) understated the cost | 1550 MB with one 22 MB cell: 20 plain copies plus 8 `lower(notes) BETWEEN ...`, since `BETWEEN` runs its left operand twice | Corrected below; count `BETWEEN` operands twice |
+| F1: `ORDER BY` with a large `LIMIT` or `OFFSET` keeps that many wide rows, whatever `work_mem` is | About 1 GB for one call (869 MB at `LIMIT 25000`, 1038 MB at `LIMIT 30000`, 500 orders, 500 tickets, 1856-character cells); 4.3 GB for five concurrent calls | Refused: with `ORDER BY`, `LIMIT` and `OFFSET` are non-negative integer literals that add up to at most 1000 |
+| F2: always-true `ON` conditions make the planner hash a join of two tables, past `work_mem` | 1001 MB at 500 by 500 rows; the 2.2 GB test cap reached at 800 by 800, not analyzed | Refused twice over (join keys, `ON` contents), and `enable_hashjoin` is off |
+| F3: memory understated, `BETWEEN` runs its left operand twice | 1550 MB with one 22 MB cell: 20 plain copies plus 8 `lower(notes) BETWEEN ...` | Calls and text casts inside the left operand count twice, so 4 such terms at most |
 
-**Root cause:** every rejection of the guard except the wide-number one is the same problem. PostgreSQL has no per-backend memory limit, some operators ignore `work_mem`, and the planner chooses them from data the guard cannot see. A syntax allowlist can remove known shapes but cannot prove that none is left.
+### This pass
+
+- **Sorted `LIMIT`** (`MAX_SORTED_ROWS` = 1000). Without `ORDER BY` any size is accepted: the sorts that `DISTINCT` and `GROUP BY` use are not bounded by `LIMIT`, so they keep to `work_mem` and `temp_file_limit`. Without `LIMIT` and `OFFSET`, the outer limit of the wrapper (at most 101) bounds the sort.
+- **Join keys** (`JOIN_KEYS`): `orders.customer_id` = `customers.id`, `support_metrics.customer_id` = `customers.id`, `orders.customer_id` = `support_metrics.customer_id`, `customers.region` = `daily_revenue.region`. Each `ON` holds exactly one of them between the joined table and an earlier one. Every other top-level `AND` part is a qualified column compared with a literal or parameter (at most one cast).
+- **`enable_hashjoin` = off**, as a role setting and as `SET LOCAL` in each read-only transaction. It is a planner preference, not a prohibition.
+- **Analytics pool:** at most `ANALYTICS_POOL_MAX` = 2 sessions. A request waits at most `ANALYTICS_WAIT_TIMEOUT_MS` = 5000 ms (longer than the 3 s `statement_timeout`, so one queued behind a slow statement runs), then fails with `POOL_LIMIT`. The tool returns `QUERY_FAILED` and logs `POOL_LIMIT`. Idle sessions close after `ANALYTICS_IDLE_TIMEOUT_MS` = 10000 ms. The app pool is unchanged. The cap is per gateway process.
+- **Container boundary:** [`deploy/`](../deploy/README.md) requires a server of its own for `gatekeeper_analytics` with a hard memory limit, no swap, few connections and a per-process address-space limit. The compose file there was **not run**. `scripts/migrate.sh` still expects one server with both databases.
+
+### Still accepted
+
+- Memory of result columns times cell size: 20 copies of one 22 MB cell reached 879 MB (measured by the author of the redesign, not re-measured). Up to 4 `lower(...) BETWEEN` terms can add to it; that combination was not measured.
+- Whatever the planner does with accepted statements beyond the known shapes. The container limit contains it.
+- A cell size is set by whoever loads the data.
 
 ### What is no longer allowed (MVP tradeoff)
 
@@ -269,8 +304,10 @@ The guard accepts one flat `SELECT`. Everything below gives `SQL_GUARD_REJECTED`
 | --- | --- |
 | `WITH`, subqueries anywhere (also `EXISTS`, `IN (SELECT ...)`, scalar), `LATERAL`, functions in `FROM` | Join the tables, or run several queries and combine the results |
 | `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` | One query per part |
-| Comma joins, `CROSS`, `NATURAL`, `RIGHT`, `FULL`, `USING`, join aliases, more than 2 joins, the same table twice | `INNER` or `LEFT JOIN ... ON` with an equality of a column of the new table and one of an earlier table |
-| `ON` conditions without that equality as a top-level `AND` part | Add the equality; keep other conditions beside it |
+| Comma joins, `CROSS`, `NATURAL`, `RIGHT`, `FULL`, `USING`, join aliases, more than 2 joins, the same table twice | `INNER` or `LEFT JOIN ... ON` with a declared key equality |
+| A join on any other column pair; a second condition between columns in `ON`, a second key included | Join on a declared key; put the rest in `WHERE` |
+| In `ON`: functions, arithmetic, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `OR`, `NOT`, unqualified columns | Move it to `WHERE`. For a `LEFT JOIN` this changes the meaning, and there is no replacement |
+| With `ORDER BY`: `LIMIT` plus `OFFSET` above 1000, or as a parameter, cast, `NULL` or `ALL` | Page by a key in `WHERE`; write literals |
 | `DISTINCT ON`, windows, grouping sets, row and array constructors, `COLLATE` | Aggregate with `GROUP BY` |
 | Every function except `count`, `sum`, `avg`, `min`, `max`, `lower`, `upper`, `length`, `date_trunc` (and `coalesce`, `nullif`), so also `round`, `abs`, `trim`, `substring`, `extract`, `greatest` | Format or round in the client; use `date_trunc` for periods |
 | `CASE x WHEN`, `IS DISTINCT FROM`, `IS TRUE`, `BETWEEN SYMMETRIC`, `||`, `^` | Searched `CASE`, plain comparisons |
@@ -286,46 +323,53 @@ The tool description in `src/policy/manifest.ts` does not say any of this. Chang
 
 ### Bounds
 
-Constants in `src/policy/sqlGuard.ts`: 300 expression nodes, expression depth 16, 20 result columns (`*` expanded), 20 `GROUP BY` or `ORDER BY` entries, 2 joins, 50 `IN` items, 8 `coalesce` arguments or `CASE` branches, 18 digits per numeric literal (a literal beyond 32 bits must be a plain decimal; hexadecimal and digit-separator forms that fit 32 bits are ordinary integers), 256 characters per string literal, 4 operators `*` `/` `%`, 10 operators `+` `-`, 2 `LIKE` operators with patterns of 32 characters, 8 scalar function calls and casts to or from text together (casts of literals and parameters are not counted), 10 aggregate calls. Unchanged: 2000 characters of SQL, 20 parameters, 100 rows, 64 KB of serialized rows.
+Constants in `src/policy/sqlGuard.ts`: 300 expression nodes, expression depth 16, 20 result columns (`*` expanded), 20 `GROUP BY` or `ORDER BY` entries, 2 joins, 50 `IN` items, 8 `coalesce` arguments or `CASE` branches, 18 digits per numeric literal (a literal beyond 32 bits must be a plain decimal; hexadecimal and digit-separator forms that fit 32 bits are ordinary integers), 256 characters per string literal, 4 operators `*` `/` `%`, 10 operators `+` `-`, 2 `LIKE` operators with patterns of 32 characters, 8 scalar function calls and casts to or from text together (casts of literals and parameters are not counted; those in the left operand of `BETWEEN` count twice), 10 aggregate calls, `LIMIT` plus `OFFSET` 1000 with `ORDER BY`, the four join keys. Unchanged: 2000 characters of SQL, 20 parameters, 100 rows, 64 KB of serialized rows.
 
 A wide number cannot reach arithmetic, `sum` or `avg`: these take only values that come from integer columns, bounded literals, `count`, `length`, casts to an integer type, and arithmetic on those. This depends on no analytics column being `numeric`; a test compares the guard's column kinds with the server's.
 
 ### Role settings
 
-`gatekeeper_ro`: `statement_timeout` 3000 ms, `lock_timeout` 1000 ms, `idle_in_transaction_session_timeout` 5000 ms, `search_path` `analytics`, `work_mem` 4 MB, `temp_file_limit` 16 MB, `max_parallel_workers_per_gather` 0. Every read-only transaction repeats them with `SET LOCAL`, except `temp_file_limit`, which only a superuser can set. It also sets `standard_conforming_strings` on, so that the server reads string literals as the guard's parser does.
+`gatekeeper_ro`: `statement_timeout` 3000 ms, `lock_timeout` 1000 ms, `idle_in_transaction_session_timeout` 5000 ms, `search_path` `analytics`, `work_mem` 4 MB, `temp_file_limit` 16 MB, `max_parallel_workers_per_gather` 0, `enable_hashjoin` off. Every read-only transaction repeats them with `SET LOCAL`, except `temp_file_limit`, which only a superuser can set. It also sets `standard_conforming_strings` on, so that the server reads string literals as the guard's parser does.
 
 ### Limits of this control
 
-- **Hard memory limits against denial of service still require operating-system or container cgroups in deployment.** PostgreSQL has no per-backend memory cap; `work_mem` is per sort or hash node, and a hash join on one repeated key can exceed it.
+- **Hard memory limits are a deployment requirement ([`deploy/`](../deploy/README.md)).** PostgreSQL has no per-backend memory cap; `work_mem` is per sort or hash node, and a hash join on one repeated key can exceed it.
 - **Cell size is controlled by whoever loads the data, not by the gateway.** No runtime role can write the analytics tables: in `db/roles.sql` only `gatekeeper_ro` may connect to `gatekeeper_analytics`, and it has `SELECT` only. A length limit on the text columns would bound the cost; it needs a migration.
 
 ### Memory and time
 
-The guard does not see the size of stored cells or the number of rows. Memory and the per-row cost of `LIKE` and text functions can grow with them, and `statement_timeout` is checked between rows, not inside `LIKE` or one row's arithmetic.
+The guard does not see the size of stored cells or the number of rows. Memory and the per-row cost of `LIKE` and text functions can grow with them, and `statement_timeout` is checked between rows, not inside `LIKE` or one row's arithmetic. Two worst-case `ILIKE` over 10 MB cells took about 1.1 to 1.5 s for three rows (measured by the author of the redesign).
 
-Measured as backend peak resident memory (shared buffers touched included) on a local PostgreSQL 16 cluster, locale `C`, encoding `UTF8`, `work_mem` 4 MB:
+Measured in this pass (backend peak resident memory, PostgreSQL 16.16, `work_mem` 4 MB, 800 orders and 800 tickets of one customer with 1856-character cells, 5000 matching `daily_revenue` rows):
 
-| Data | Shapes | Largest |
-| --- | --- | --- |
-| One customer owning 500 or 4000 orders and as many tickets, one 1 MB cell, compressible or random | Accepted `count(DISTINCT)` of text and of `lower`, `GROUP BY` and `DISTINCT` on text and on `lower`, `ORDER BY` text, joins with extra text conditions, `coalesce` and `CASE` returning text, `FILTER` | 109 MB (the same with a 10-character cell, so it follows the join) |
-| 2000 more orders and tickets for one customer, a 1 MB space-padded `notes` in every customer row, `memo` and `comment` of 1500 characters; 279 statements accepted by the guard from a random generator over 5 minutes | Grouped and ungrouped | 112 MB |
-| One row with two 10 MB cells | Comparisons, `IS NOT NULL`, `coalesce`, `CASE`, `nullif`, `IN`, `BETWEEN`, each repeated up to the node or length cap | 58 MB |
-| 4001 orders and tickets for one customer whose `notes` and `name` are 10 MB | 19 plain copies of the cell, sorted | 390 MB |
-| Same, or a single row with such cells | 8 `lower` calls in result columns, no `ORDER BY` | 333 MB |
-| Same | 8 casts to text | 179 MB |
-| A single row with two 10 MB cells | 20 result columns: 8 `coalesce` and 12 plain copies | 419 MB |
-| One row with a 22 MB cell | 20 copies of the cell through `coalesce` | 879 MB |
+- Both proofs of concept, sent past the guard with the role settings: 27 MB and 30 MB, both ended with `53400` (temporary file limit).
+- The nearest forms the guard accepts (the F1 columns at `LIMIT 1000` or none, the F2 conditions in `WHERE`, `DISTINCT` and `GROUP BY` with `LIMIT 25000`): 23 to 30 MB; three ended with `53400`.
+- Whether a hashed join of F2's shape stops at `temp_file_limit` or grows in memory depends on the hash of the repeated key: in a `psql` probe, keys 1, 2, 6 and 8 gave `53400`, keys 3, 4, 5 and 7 ran to `statement_timeout`. With key 3 it reached a 512 MB cgroup limit.
 
-- **What still grows:** result columns times cell size. The column cap is 20, and work in `WHERE` adds to it: the second review measured about 70 copies of the largest cell.
-- Memory also grows with table size where PostgreSQL ignores `work_mem`: a hash join can hold its whole inner side, which may itself be a join of two tables (F2), and a sort with a large inner `LIMIT` holds that many rows (F1).
-- F1 and F2 multiply row counts by row width and need only ordinary cells. The table above did not include them. Other such shapes may exist: the planner chooses the plan, and other data, statistics or locales may choose another.
-- Two worst-case `ILIKE` over 10 MB cells took about 1.1 to 1.5 s for three rows, and `statement_timeout` does not interrupt them.
+**What `enable_hashjoin` off costs** (`sqlGuardLoad` heavy shapes and 150 accepted fuzz queries, 4000 rows, one run each): with it off, 98 queries returned rows and 5 timed out; with it on, 102 and 1; the fuzz test took 21 s against 11 s. Large joins that need a sort can end with `53400` or `57014`.
+
+### Memory-cap test
+
+`tests/manual/memory-cap.sh`, run by hand as root in this container (cgroup v1; not part of `check.sh`; a throwaway process first showed that the limit kills). Two PostgreSQL 16 clusters on ports 55441 and 55442: analytics inside a child cgroup limited to 512 MB without swap, app outside it. `migrate.sh` migrated both databases on each cluster and only the relevant one was used. Statements went through the real `createPools`; runaways bypassed the guard with hash joins on. The final run reported every expectation held.
+
+| Scenario | Observed |
+| --- | --- |
+| A: cgroup only, F2 and F1 shapes | `oom_kill` +1 each; client `Connection terminated unexpectedly` after 297 and 372 ms; the pool answered again about 120 ms later after one `57P03`; analytics row counts and checksums unchanged; app connection and data unaffected (12 and 13 probes, no error) |
+| B: plus `ulimit -v` 320 MB (idle backend: 111 MB) | Both shapes `53200 out of memory` after 155 and 215 ms; no kill; peak 228 MB; the other analytics session kept its backend; app unaffected |
+| C: two accepted statements at once, ordinary cells | Both ended with `53400`; no kill; peak 56 MB |
+| C: two accepted statements at once, 20 `coalesce` copies of a 10 MB cell, cgroup only | **`oom_kill` +1: the guard's accepted language can reach the limit.** Both calls gave `QUERY_FAILED`; data unchanged; app unaffected |
+| C: the same with `ulimit -v` | `53200` for both; no kill; peak 301 MB |
+| D, contrast: one capped cluster with both databases | `oom_kill` +1 and the open app connection was reset |
+
+The `ulimit` protects only when the sessions that can run away fit under the limit together; an earlier run with 384 MB per process under the same 512 MB limit had a kill in scenario C. The sizing rule is in [`deploy/README.md`](../deploy/README.md).
 
 ## Card 1.3 verification results
 
+`bash scripts/check.sh` in this pass, run by its author: unit 663 of 663 and integration 97 of 97 passed, `npm audit` found 0 vulnerabilities. Of the 8000 fuzz statements, 2421 generated and 150 edited ones were accepted and kept the invariants, which now include the join, sorted `LIMIT` and `BETWEEN` rules. 21 mutations of the new controls each turned a test red and green again after a byte-identical restore. No reviewer has verified these. The rest of this section records the redesign before this pass.
+
 From local runs with Node 22.24.0 on ephemeral PostgreSQL 16 clusters. They record observations and close no gate. Source paths are under `node_modules/`.
 
-`bash scripts/check.sh` on the redesign: unit 597 of 597 and integration 86 of 86 passed, `npm audit` found 0 vulnerabilities. The unit run includes 4000 generated and 4000 edited fuzz statements (`tests/unit/sqlGuardFuzz.test.ts`). `tests/integration/sqlGuardLoad.test.ts` runs the heaviest accepted shapes and 150 accepted fuzz queries through the query tool and requires each to end within 3.5 s with cells of at most 1 MB. It also runs the grouped, sorted and cast shapes of the review on a skewed key with a large cell and requires each backend to stay under 200 MB. The author ran 82 mutations, each removing or loosening one control. 81 turned their test red. The one that did not removes the `GROUP BY` part of the `lower`/`upper` rule and runs only the fuzzer, which does not generate that shape; the unit test turns red for it. These are the author's own runs, not verified by a reviewer.
+`bash scripts/check.sh` on the redesign (`b4617c8`): unit 597 of 597 and integration 86 of 86 passed, `npm audit` found 0 vulnerabilities. The unit run includes 4000 generated and 4000 edited fuzz statements (`tests/unit/sqlGuardFuzz.test.ts`). `tests/integration/sqlGuardLoad.test.ts` runs the heaviest accepted shapes and 150 accepted fuzz queries through the query tool and requires each to end within 3.5 s with cells of at most 1 MB. It also runs the grouped, sorted and cast shapes of the review on a skewed key with a large cell and requires each backend to stay under 200 MB. The author ran 82 mutations, each removing or loosening one control. 81 turned their test red. The one that did not removes the `GROUP BY` part of the `lower`/`upper` rule and runs only the fuzzer, which does not generate that shape; the unit test turns red for it. These are the author's own runs, not verified by a reviewer.
 
 ### SDK API names
 
@@ -396,7 +440,8 @@ Not built or not accepted:
 
 - PostgreSQL 17, Neon or any pooler, a real TLS connection, Node 26, and CI.
 - SQL guard, read tools, manifest digest, stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection: run locally, not yet accepted.
-- Memory under a deployment limit (cgroups), with many concurrent queries, or with large tables.
+- Memory limits in real containers or cgroup v2, the compose file in `deploy/`, large tables, several gateway processes, and more than 2 sessions on the server.
+- Whether a session dropped by the gateway (oversized result) can briefly exist on the server beside 2 new ones.
 - Auth, token create and revoke, scopes, tenancy, rate limits, redaction, and the audit hash chain.
 - Injection telemetry is not built.
 - Task tools, approval and cancel CLIs, and the bounded runner.

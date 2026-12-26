@@ -4,8 +4,10 @@
  * control over catalog reads (ADR-001), so every doubt is a refusal.
  *
  * The accepted language is deliberately small: one flat SELECT over at most three allowlisted
- * tables. PostgreSQL has no per-backend memory limit and does not interrupt every operator, so
- * the guard does not try to predict the cost of a wider language.
+ * tables, joined on declared keys. PostgreSQL has no per-backend memory limit and does not
+ * interrupt every operator, so the guard does not try to predict the cost of a wider language.
+ * It refuses the memory shapes that are known; what the planner does beyond them is contained
+ * by running gatekeeper_analytics under its own memory limit (deploy/).
  *
  * Every expression gets a kind. Only `int` and `num` reach arithmetic, sum() and avg(), and
  * they come from nothing but integer columns, short numeric literals, count(), length(),
@@ -53,6 +55,12 @@ export const MAX_LIKE_OPERATORS = 2;
 export const MAX_SCALAR_CALLS = 8;
 /** Each DISTINCT aggregate has a sort of its own, of up to work_mem. */
 export const MAX_AGGREGATE_CALLS = 10;
+/**
+ * LIMIT plus OFFSET of a statement with ORDER BY. A sort under a LIMIT keeps that many rows in
+ * memory whatever work_mem is, so both must also be literals. Without either of them the outer
+ * LIMIT of the wrapper bounds the sort.
+ */
+export const MAX_SORTED_ROWS = 1000;
 
 export const TABLE_SCHEMA = 'analytics';
 
@@ -82,6 +90,13 @@ export const TABLE_COLUMNS: ReadonlyMap<string, readonly string[]> = new Map(
   [...TABLE_KINDS].map(([name, columns]) => [name, [...columns.keys()]]),
 );
 export const TABLES: readonly string[] = [...TABLE_KINDS.keys()];
+/** The column pairs two tables may be joined on. */
+export const JOIN_KEYS: readonly (readonly [string, string])[] = [
+  ['orders.customer_id', 'customers.id'],
+  ['support_metrics.customer_id', 'customers.id'],
+  ['orders.customer_id', 'support_metrics.customer_id'],
+  ['customers.region', 'daily_revenue.region'],
+];
 
 /** GROUP BY resolves a bare name to a system column before it looks at output names. */
 const SYSTEM_COLUMNS = new Set(['tableoid', 'ctid', 'xmin', 'xmax', 'cmin', 'cmax']);
@@ -410,7 +425,14 @@ function membership(node: Node, isList: boolean, context: Context): Kind {
   } else {
     must(items.length === 2);
   }
+  const { walk } = context;
+  const before = walk.calls;
   expression(node.lexpr, inside);
+  // BETWEEN evaluates its left operand twice, so the calls inside it count twice.
+  if (!isList) {
+    walk.calls += walk.calls - before;
+    must(walk.calls <= MAX_SCALAR_CALLS);
+  }
   expressions(items, inside);
   return 'bool';
 }
@@ -556,18 +578,50 @@ function conjuncts(value: unknown): unknown[] {
   return list(object(body).args).flatMap(conjuncts);
 }
 
-/** Whether this is `a.x = b.y` with one side naming the joined table and the other an earlier one. */
-function joins(value: unknown, joined: string): boolean {
+/** The parts of a comparison, or undefined for anything else. */
+function comparison(value: unknown): { operator: string; sides: [unknown, unknown] } | undefined {
   const [type, body] = tagged(value);
-  if (type !== 'A_Expr') return false;
+  if (type !== 'A_Expr') return undefined;
   const node = object(body);
-  if (node.kind !== 'AEXPR_OP' || names(node.name).join() !== '=' || node.lexpr === undefined) return false;
-  const sides = [node.lexpr, node.rexpr].map((side) => {
-    const [sideType, ref] = tagged(side);
-    return sideType === 'ColumnRef' ? reference(ref).parts.at(-2) : undefined;
+  if (node.kind !== 'AEXPR_OP' || node.lexpr === undefined) return undefined;
+  const operator = names(node.name).join('.');
+  return COMPARISONS.has(operator) ? { operator, sides: [node.lexpr, node.rexpr] } : undefined;
+}
+
+/** A column written with its table or alias, or undefined for anything else. */
+function qualified(value: unknown): string[] | undefined {
+  const [type, body] = tagged(value);
+  if (type !== 'ColumnRef') return undefined;
+  const { parts, star } = reference(body);
+  return !star && parts.length > 1 ? parts : undefined;
+}
+
+/** Whether this is `a.x = b.y` on a declared key pair, one side the joined table and the other an earlier one. */
+function isJoinKey(value: unknown, joined: string, walk: Walk): boolean {
+  const found = comparison(value);
+  if (found?.operator !== '=') return false;
+  const sides = found.sides.map(qualified);
+  if (sides.some((parts) => parts === undefined)) return false;
+  const columns = sides.map((parts) => {
+    const range = rangeOf(parts!.slice(0, -1), walk);
+    return { refname: parts!.at(-2)!, name: `${range.table}.${parts!.at(-1)!}` };
   });
-  // The names themselves are resolved when the whole ON clause is checked.
-  return sides.every((name) => name !== undefined) && sides.filter((name) => name === joined).length === 1;
+  const [left, right] = columns as [(typeof columns)[number], (typeof columns)[number]];
+  return (
+    (left.refname === joined) !== (right.refname === joined) &&
+    JOIN_KEYS.some(([a, b]) => (a === left.name && b === right.name) || (a === right.name && b === left.name))
+  );
+}
+
+/** Whether this compares a qualified column with a literal or parameter: all else an ON clause may hold. */
+function isJoinFilter(value: unknown): boolean {
+  const found = comparison(value);
+  if (found === undefined) return false;
+  const [left, right] = found.sides;
+  return (
+    (qualified(left) !== undefined && isSimpleValue(right)) ||
+    (qualified(right) !== undefined && isSimpleValue(left))
+  );
 }
 
 function fromItem(value: unknown, walk: Walk, count: number): void {
@@ -583,7 +637,11 @@ function fromItem(value: unknown, walk: Walk, count: number): void {
   fromItem(node.larg, walk, count + 1);
   const joined = addTable(node.rarg, walk);
   // CROSS JOIN is an inner join without a condition. Only the tables so far are in scope.
-  must(node.quals !== undefined && conjuncts(node.quals).some((part) => joins(part, joined)));
+  must(node.quals !== undefined);
+  // Any other condition between columns can make the planner join on it, or give it no key at
+  // all, and then hold one side in memory. Such conditions belong in WHERE.
+  const rest = conjuncts(node.quals).filter((part) => !isJoinFilter(part));
+  must(rest.length === 1 && isJoinKey(rest[0], joined, walk));
   expression(node.quals, { walk, depth: 0, inRange: false, sorted: false });
 }
 
@@ -663,11 +721,25 @@ function select(value: unknown, walk: Walk): void {
       entry(by.node, outputs, output);
     }
   }
+  let sortedRows = 0;
   for (const limit of [node.limitOffset, node.limitCount]) {
     if (limit === undefined) continue;
     must(isSimpleValue(limit));
     expression(limit, context);
+    if (node.sortClause !== undefined) sortedRows += rowCount(limit);
   }
+  must(sortedRows <= MAX_SORTED_ROWS);
+}
+
+/** The value of a plain non-negative integer literal. A parameter, a cast or NULL is refused. */
+function rowCount(value: unknown): number {
+  const [type, body] = tagged(value);
+  must(type === 'A_Const');
+  const { ival } = object(body);
+  // The parser omits a zero.
+  const count = object(ival).ival ?? 0;
+  must(typeof count === 'number' && Number.isInteger(count) && count >= 0);
+  return count;
 }
 
 /**

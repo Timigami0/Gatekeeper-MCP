@@ -381,6 +381,7 @@ describe('pools', () => {
       c.query<{ rolconfig: string[] }>("SELECT rolconfig FROM pg_roles WHERE rolname = 'gatekeeper_ro'"),
     );
     expect([...rows[0]!.rolconfig].sort()).toEqual([
+      'enable_hashjoin=off',
       'idle_in_transaction_session_timeout=5000ms',
       'lock_timeout=1000ms',
       'max_parallel_workers_per_gather=0',

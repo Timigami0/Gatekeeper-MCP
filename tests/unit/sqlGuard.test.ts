@@ -10,12 +10,15 @@ import {
   MAX_NODES,
   MAX_NUMBER_DIGITS,
   MAX_PRODUCT_OPERATORS,
+  JOIN_KEYS,
   MAX_SCALAR_CALLS,
+  MAX_SORTED_ROWS,
   MAX_STRING_CHARS,
   MAX_SUM_OPERATORS,
   SqlGuardError,
   guardSql,
 } from '../../src/policy/sqlGuard.js';
+import { DUPLICATED_HEAVY_JOIN, SORT_WITH_LARGE_LIMIT } from '../fixtures/pocs.js';
 
 /** The outcome of the guard: the wrapped statement, or the error code. */
 const run = (sql: string, params = 0, cap = 50) =>
@@ -716,7 +719,7 @@ describe('no new text copies in the rows of a sorted statement', () => {
     "SELECT name FROM customers WHERE lower(name) = 'x' ORDER BY name",
     "SELECT region FROM customers GROUP BY region HAVING upper(region) <> 'X' ORDER BY region",
     'SELECT name, length(notes), notes::text FROM customers ORDER BY name',
-    'SELECT c.id FROM customers c JOIN orders o ON o.customer_id = c.id AND lower(o.memo) <> c.name ORDER BY c.id',
+    'SELECT c.id FROM customers c JOIN orders o ON o.customer_id = c.id WHERE lower(o.memo) <> c.name ORDER BY c.id',
   ]);
 });
 
@@ -741,7 +744,7 @@ describe('allowed queries', () => {
     'SELECT id FROM orders WHERE id BETWEEN 1 AND 500 AND memo IS NOT NULL AND NOT (id > 3 OR amount_cents IS NULL)',
     'SELECT id::text, amount_cents::numeric, ordered_at::date FROM orders',
     ['SELECT id FROM orders WHERE status = $1 AND id IN ($2, $3::int) AND ordered_at BETWEEN $4 AND $5', 5],
-    ['SELECT id FROM orders ORDER BY id LIMIT $1 OFFSET $2::int', 2],
+    ['SELECT id FROM orders LIMIT $1 OFFSET $2::int', 2],
     'SELECT id FROM orders LIMIT ALL',
     'SELECT id FROM orders FETCH FIRST ROW ONLY',
     'SELECT 1;',
@@ -762,5 +765,158 @@ describe('allowed queries', () => {
     // Offsets are in bytes, not characters.
     expect(await run("SELECT 'é€😀' ; -- é", 0, 7)).toBe(wrapped("SELECT 'é€😀' "));
     expect(await run("SELECT 'é€😀', 1.5", 0, 7)).toBe(wrapped("SELECT 'é€😀', 1.5"));
+  });
+});
+
+// A sort under a LIMIT keeps that many rows in memory, whatever work_mem is.
+describe('a sorted statement keeps few rows', () => {
+  const sorted = (tail: string): string => `SELECT id FROM orders ORDER BY id ${tail}`;
+
+  it('review F1: 19 text columns sorted under LIMIT 25000', async () => {
+    expect(await run(SORT_WITH_LARGE_LIMIT)).toBe(REJECTED);
+    // Only the limit is at fault.
+    expect(await run(SORT_WITH_LARGE_LIMIT.replace('LIMIT 25000', 'LIMIT 1000'))).toContain('gk_guarded');
+    expect(await run(SORT_WITH_LARGE_LIMIT.replace('LIMIT 25000', 'LIMIT 1001'))).toBe(REJECTED);
+    expect(await run(SORT_WITH_LARGE_LIMIT.replace('LIMIT 25000', 'OFFSET 25000'))).toBe(REJECTED);
+    expect(await run(SORT_WITH_LARGE_LIMIT.replace('LIMIT 25000', 'LIMIT $1'), 1)).toBe(REJECTED);
+    const plain = 'SELECT s.comment, o.memo FROM orders o JOIN support_metrics s ON s.customer_id = o.customer_id';
+    expect(await run(`${plain} ORDER BY o.id + 0 DESC LIMIT 25000`)).toBe(REJECTED);
+  });
+
+  it('bounds LIMIT plus OFFSET', async () => {
+    expect(MAX_SORTED_ROWS).toBe(1000);
+    await bound(MAX_SORTED_ROWS, (n) => sorted(`LIMIT ${n}`));
+    await bound(MAX_SORTED_ROWS, (n) => sorted(`OFFSET ${n}`));
+    await bound(MAX_SORTED_ROWS, (n) => sorted(`LIMIT ${n - 400} OFFSET 400`));
+    await bound(MAX_SORTED_ROWS, (n) => sorted(`FETCH FIRST ${n} ROWS ONLY`));
+    await bound(MAX_SORTED_ROWS, (n) => `SELECT DISTINCT status FROM orders ORDER BY status LIMIT ${n}`);
+  });
+
+  rejects([
+    sorted('LIMIT 1001'),
+    sorted('LIMIT 25000'),
+    sorted('LIMIT 2147483647'),
+    sorted('LIMIT 99999999999'),
+    sorted('LIMIT 10 OFFSET 991'),
+    sorted('LIMIT -1'),
+    sorted('LIMIT 10.0'),
+    sorted('LIMIT NULL'),
+    sorted('LIMIT ALL'),
+    sorted('OFFSET NULL'),
+    sorted("LIMIT '10'"),
+    sorted('LIMIT 10::int'),
+    sorted('OFFSET 0::int8'),
+    sorted('LIMIT +5'),
+    [sorted('LIMIT $1'), 1],
+    [sorted('LIMIT 10 OFFSET $1'), 1],
+    [sorted('LIMIT $1::int'), 1],
+  ]);
+
+  accepts([
+    sorted('LIMIT 10'),
+    sorted('LIMIT 0 OFFSET 0'),
+    sorted('LIMIT 500 OFFSET 500'),
+    sorted(''),
+    // Without ORDER BY no sort is bounded by the LIMIT: a sort for DISTINCT or GROUP BY keeps to work_mem.
+    'SELECT DISTINCT memo FROM orders LIMIT 25000',
+    'SELECT memo, count(*) FROM orders GROUP BY memo LIMIT 25000 OFFSET 25000',
+  ]);
+});
+
+describe('joins are on declared keys, and ON holds nothing else between columns', () => {
+  const ALIAS: Record<string, string> = { customers: 'c', orders: 'o', support_metrics: 's', daily_revenue: 'd' };
+  const side = (key: string) => {
+    const [table, column] = key.split('.') as [string, string];
+    return { table, alias: ALIAS[table]!, column: `${ALIAS[table]!}.${column}` };
+  };
+  const on = (condition: string) => `SELECT c.id FROM customers c JOIN orders o ON ${condition}`;
+  const keyed = (rest: string) => on(`o.customer_id = c.id AND ${rest}`);
+
+  it('has exactly these pairs', () => {
+    expect(JOIN_KEYS).toEqual([
+      ['orders.customer_id', 'customers.id'],
+      ['support_metrics.customer_id', 'customers.id'],
+      ['orders.customer_id', 'support_metrics.customer_id'],
+      ['customers.region', 'daily_revenue.region'],
+    ]);
+  });
+
+  it.each(JOIN_KEYS)('joins %s to %s, whichever side is written or joined first', async (left, right) => {
+    const [a, b] = [side(left), side(right)];
+    for (const [first, second] of [[a, b], [b, a]] as const) {
+      for (const condition of [`${a.column} = ${b.column}`, `${b.column} = ${a.column}`]) {
+        const sql = `SELECT 1 FROM ${first.table} ${first.alias} LEFT JOIN ${second.table} ${second.alias} ON ${condition}`;
+        expect(await run(sql), sql).toContain('gk_guarded');
+      }
+    }
+  });
+
+  it('review F2: the duplicated heavy join, and each half of it alone', async () => {
+    expect(await run(DUPLICATED_HEAVY_JOIN)).toBe(REJECTED);
+    const two = 'SELECT count(o.memo) FROM orders o JOIN support_metrics s ON s.customer_id = o.customer_id';
+    expect(await run(two)).toContain('gk_guarded');
+    // Predicates of one side in ON, on a declared key.
+    expect(await run(`${two} AND nullif(o.id,0)=o.id AND nullif(s.id,0)=s.id`)).toBe(REJECTED);
+    // A key that is not declared, with nothing else in ON.
+    expect(await run(`${two} JOIN daily_revenue d ON d.order_count = o.customer_id`)).toBe(REJECTED);
+  });
+
+  rejects([
+    // Equalities of columns that are not a declared pair.
+    on('o.id = c.id'),
+    on('o.amount_cents = c.id'),
+    on('o.memo = c.name'),
+    'SELECT 1 FROM orders o JOIN daily_revenue d ON d.order_count = o.customer_id',
+    'SELECT 1 FROM orders o JOIN support_metrics s ON s.id = o.id',
+    'SELECT 1 FROM customers c JOIN daily_revenue d ON d.region = c.name',
+    // A second condition between columns, a declared pair included.
+    keyed('o.id > c.id'),
+    keyed('o.status = c.region'),
+    keyed('c.id = o.customer_id'),
+    'SELECT 1 FROM customers c JOIN orders o ON o.customer_id = c.id JOIN support_metrics s ON s.customer_id = c.id AND s.customer_id = o.customer_id',
+    // Only a comparison of a plain qualified column with a literal or parameter.
+    keyed('nullif(o.id,0)=o.id'),
+    keyed('nullif(o.id,0) = 1'),
+    keyed('o.id + 0 = 1'),
+    keyed('lower(o.memo) = \'a\''),
+    keyed('o.id::text = \'1\''),
+    keyed('amount_cents > 0'),
+    keyed('o.id = 1 + 0'),
+    keyed('o.id = 1::int::int'),
+    keyed('o.memo IS NOT NULL'),
+    keyed('o.id IN (1, 2)'),
+    keyed('o.id BETWEEN 1 AND 2'),
+    keyed("o.memo LIKE 'a%'"),
+    keyed('(o.id > 0 OR o.id < 5)'),
+    keyed('NOT (o.id > 0)'),
+    keyed('true'),
+    keyed('1 = 1'),
+    keyed('coalesce(o.id > 0, true)'),
+  ]);
+
+  accepts([
+    keyed("o.status = 'paid' AND o.amount_cents >= 1 AND 5 < o.id AND c.region <> 'x'"),
+    [keyed('o.status = $1 AND o.ordered_at > $2::date'), 2],
+    keyed("c.signed_up <= '2026-01-01'::date"),
+  ]);
+});
+
+describe('BETWEEN evaluates its left operand twice', () => {
+  const terms = (n: number, make: string) => times(n, () => make).join(' AND ');
+
+  it.each(['lower(memo)', 'memo::text', "coalesce(upper(memo), 'x')"])('counts %s twice', async (operand) => {
+    for (const not of ['', 'NOT ']) {
+      const term = `${operand} ${not}BETWEEN 'a' AND 'b'`;
+      await bound(MAX_SCALAR_CALLS / 2, (n) => `SELECT id FROM orders WHERE ${terms(n, term)}`);
+    }
+  });
+
+  it('counts the bounds once', async () => {
+    await bound(MAX_SCALAR_CALLS, (n) => `SELECT id FROM orders WHERE ${terms(n, "memo BETWEEN lower('A') AND 'b'")}`);
+  });
+
+  it('adds up with calls outside it', async () => {
+    const between = terms(3, "lower(memo) BETWEEN 'a' AND 'b'");
+    await bound(2, (n) => `SELECT id FROM orders WHERE ${between} AND ${terms(n, "upper(memo) = 'x'")}`);
   });
 });

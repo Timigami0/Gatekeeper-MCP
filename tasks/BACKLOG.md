@@ -63,6 +63,10 @@ The spec gives only the card range and a few notes (Card 1.3 verifies SDK API na
   - Compatibility of Claude Code and Inspector CLI with stateless 2026-07-28 is recorded (OP9). Any check not run stays TO VERIFY.
   - A failed SDK or pin verification stops the card and escalates.
 - **Blocked by (open points):** OP8, OP9 (this card does the verification).
+- **Acceptance rule for the SQL guard (Overlord decision; `reject_count` reset to 0 for this pass):**
+  - `src/policy/sqlGuard.ts` blocks scope escapes outside the four analytics tables, huge-number and timeout calculation blowups, and known structural denial-of-service shapes, both proofs of concept in `tests/fixtures/pocs.ts` included.
+  - Arbitrary PostgreSQL planner memory inside a memory-capped analytics database container or process is accepted as a contained infrastructure boundary, provided a runaway query fails cleanly without corrupting data or affecting `gatekeeper_app`.
+  - State and results are in [`docs/status.md`](../docs/status.md#card-13-narrowed-sql-guard).
 - **Introduces dependencies:** `@modelcontextprotocol/server` 2.6.0, `@modelcontextprotocol/node`, `@modelcontextprotocol/client` (proposal, for the test transport; package name TO VERIFY), `libpg-query`, `zod` 4.6.7, Inspector CLI (package name TO VERIFY).
 
 ## Week 2: auth, audit, read path, approval core, evals

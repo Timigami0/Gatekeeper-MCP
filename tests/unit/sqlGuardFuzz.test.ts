@@ -131,6 +131,93 @@ async function invariants(sql: string): Promise<void> {
     }
   }
   expect(columns, sql).toBeLessThanOrEqual(20);
+  checkJoins(select, refnames, sql);
+  checkSortedLimit(select, sql);
+  expect(scalarCalls(select), sql).toBeLessThanOrEqual(8);
+}
+
+// Written out again, as above.
+const KEY_PAIRS = [
+  'customers.id=orders.customer_id',
+  'customers.id=support_metrics.customer_id',
+  'orders.customer_id=support_metrics.customer_id',
+  'customers.region=daily_revenue.region',
+];
+const SCALAR_FUNCTIONS = ['lower', 'upper', 'length', 'date_trunc'];
+
+type Ref = { fields: { String?: { sval: string } }[] };
+const columnParts = (value: unknown): string[] | undefined => {
+  const ref = (value as { ColumnRef?: Ref }).ColumnRef;
+  return ref === undefined || ref.fields.length < 2 ? undefined : ref.fields.map((f) => f.String!.sval);
+};
+const literalLike = (value: unknown): boolean => {
+  const node = value as { A_Const?: unknown; ParamRef?: unknown; TypeCast?: { arg: Node } };
+  const inner = (node.TypeCast?.arg ?? node) as Node;
+  return 'A_Const' in inner || 'ParamRef' in inner;
+};
+const conjunctsOf = (value: unknown): unknown[] => {
+  const bool = (value as { BoolExpr?: { boolop: string; args: unknown[] } }).BoolExpr;
+  return bool?.boolop === 'AND_EXPR' ? bool.args.flatMap(conjunctsOf) : [value];
+};
+
+/** Each ON clause: one equality on a declared key, and otherwise columns against literals. */
+function checkJoins(select: Node, refnames: ReadonlyMap<string, string>, sql: string): void {
+  for (const [key, value] of walk(select)) {
+    if (key !== 'JoinExpr') continue;
+    const join = value as { quals: unknown; rarg: { RangeVar: { relname: string; alias?: { aliasname: string } } } };
+    const joined = join.rarg.RangeVar.alias?.aliasname ?? join.rarg.RangeVar.relname;
+    const between = conjunctsOf(join.quals).filter((part) => {
+      const expr = (part as { A_Expr?: { kind: string; name: { String: { sval: string } }[]; lexpr?: unknown; rexpr: unknown } })
+        .A_Expr;
+      if (expr?.kind !== 'AEXPR_OP' || !['=', '<>', '<', '>', '<=', '>='].includes(expr.name[0]!.String.sval)) return true;
+      return !(
+        (columnParts(expr.lexpr ?? {}) !== undefined && literalLike(expr.rexpr)) ||
+        (columnParts(expr.rexpr) !== undefined && literalLike(expr.lexpr ?? {}))
+      );
+    });
+    expect(between, sql).toHaveLength(1);
+    const expr = (between[0] as { A_Expr: { name: { String: { sval: string } }[]; lexpr: unknown; rexpr: unknown } }).A_Expr;
+    expect(expr.name[0]!.String.sval, sql).toBe('=');
+    const sides = [expr.lexpr, expr.rexpr].map((side) => columnParts(side)!);
+    expect(sides.filter((parts) => parts.at(-2) === joined), sql).toHaveLength(1);
+    const pair = sides.map((parts) => `${refnames.get(parts.at(-2)!)!}.${parts.at(-1)!}`).sort();
+    expect(KEY_PAIRS, sql).toContain(pair.join('='));
+  }
+}
+
+/** With ORDER BY: LIMIT and OFFSET are integer literals, together at most 1000. */
+function checkSortedLimit(select: Node, sql: string): void {
+  if (select['sortClause'] === undefined) return;
+  let rows = 0;
+  for (const limit of [select['limitCount'], select['limitOffset']]) {
+    if (limit === undefined) continue;
+    const literal = (limit as { A_Const?: { ival?: { ival?: number } } }).A_Const;
+    expect(literal?.ival, sql).toBeDefined();
+    const count = literal!.ival!.ival ?? 0;
+    expect(count, sql).toBeGreaterThanOrEqual(0);
+    rows += count;
+  }
+  expect(rows, sql).toBeLessThanOrEqual(1000);
+}
+
+/** Scalar calls and casts to text, those in the left operand of BETWEEN twice. A lower bound. */
+function scalarCalls(value: unknown): number {
+  if (typeof value !== 'object' || value === null) return 0;
+  let calls = 0;
+  for (const [key, child] of Object.entries(value as Node)) {
+    const node = child as Node;
+    if (key === 'FuncCall') {
+      const name = (node['funcname'] as { String: { sval: string } }[])[0]!.String.sval;
+      if (SCALAR_FUNCTIONS.includes(name)) calls += 1;
+    }
+    if (key === 'TypeCast') {
+      const type = (node['typeName'] as { names: { String: { sval: string } }[] }).names.at(-1)!.String.sval;
+      if (type === 'text') calls += 1;
+    }
+    if (key === 'A_Expr' && String(node['kind']).endsWith('BETWEEN')) calls += scalarCalls(node['lexpr']);
+    calls += scalarCalls(child);
+  }
+  return calls;
 }
 
 /** The statement the server receives must be the one that was checked, byte offsets included. */
@@ -198,6 +285,7 @@ describe('sql guard fuzz', () => {
     // Not vacuous: a large share of the well-formed statements gets through.
     expect(accepted).toBeGreaterThan(GENERATED * 0.3);
     expect(seen.size).toBeGreaterThanOrEqual(18);
+    for (const bad of ['large sorted limit', 'predicate in ON', 'undeclared join key']) expect([...seen]).toContain(bad);
   });
 
   it('keeps the invariants under random edits of valid statements', { timeout: TIME_LIMIT_MS }, async () => {

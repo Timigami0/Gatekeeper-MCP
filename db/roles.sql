@@ -117,6 +117,9 @@ ALTER ROLE gatekeeper_ro SET search_path = analytics;
 -- have their own.
 ALTER ROLE gatekeeper_ro SET work_mem = '4MB';
 ALTER ROLE gatekeeper_ro SET max_parallel_workers_per_gather = 0;
+-- A hash join whose keys repeat holds its whole inner side, past work_mem. Merge and
+-- nested loop joins spill to disk instead. This is a planner preference, not a prohibition.
+ALTER ROLE gatekeeper_ro SET enable_hashjoin = off;
 -- Unlike those above, only a superuser can change this one, so the session cannot lift it.
 -- It bounds the disk that the sorts and hashes of one session can use.
 ALTER ROLE gatekeeper_ro SET temp_file_limit = '16MB';
