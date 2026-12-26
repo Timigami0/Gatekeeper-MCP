@@ -247,7 +247,7 @@ const appUnaffected = (app: { errors: string[]; states: string[] }) =>
   expectThat(app.errors.length === 0 && app.states.length === 1, 'the open app connection and app data were unaffected');
 
 async function main(): Promise<void> {
-  const [mode, argument] = process.argv.slice(2) as [string, string | undefined];
+  const [mode, argument, limit] = process.argv.slice(2) as [string, string | undefined, string | undefined];
   if (mode === 'load') return load(argument!);
 
   const pools = gateway();
@@ -308,7 +308,21 @@ async function main(): Promise<void> {
                 : { text: 'rows', code: 'ok', ms };
             }),
           ),
-        (_results, kills) => say(`processes killed: ${kills}`),
+        (results, kills) => {
+          say(`processes killed: ${kills}`);
+          expectThat(results.every((r) => r.code === 'error'), 'both statements failed');
+          const codes = (code: string) => logged.length === 2 && logged.every((c) => c === code);
+          if (limit === 'ulimit') {
+            expectThat(kills === 0, 'no process was killed under ulimit -v');
+            expectThat(codes('53200'), 'both failed with 53200');
+          } else if (argument === 'ordinary') {
+            expectThat(kills === 0, 'no process was killed');
+            expectThat(codes('53400'), 'both failed with 53400 (temporary file limit)');
+          } else {
+            // The finding that makes ulimit -v a requirement. If it stops holding, say so.
+            expectThat(kills >= 1, 'without ulimit -v the kernel killed a process');
+          }
+        },
       );
       say(`logged codes: ${logged.join(', ') || 'none'}`);
       appUnaffected(app);

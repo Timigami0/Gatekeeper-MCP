@@ -8,6 +8,8 @@ export interface ClusterOptions {
   readonly dir: string;
   readonly port: number;
   readonly binDir: string;
+  /** Added to the environment of initdb and the server, such as LOCPATH. */
+  readonly env?: Record<string, string>;
 }
 
 export interface Cluster {
@@ -21,11 +23,11 @@ const ADMIN_USER = 'gk_admin';
 // initdb and the server refuse to run as root.
 const isRoot = process.getuid?.() === 0;
 
-function run(command: string, args: string[]): string {
+function run(command: string, args: string[], env: Record<string, string> = {}): string {
   const [file, argv] = isRoot
     ? ['runuser', ['-u', 'postgres', '--', command, ...args]]
     : [command, args];
-  const result = spawnSync(file, argv, { cwd: '/', encoding: 'utf8', timeout: 90_000 });
+  const result = spawnSync(file, argv, { cwd: '/', encoding: 'utf8', timeout: 90_000, env: { ...process.env, ...env } });
   if (result.status !== 0) {
     throw new Error(`${command} failed: ${result.error?.message ?? `${result.stderr}${result.stdout}`}`);
   }
@@ -38,7 +40,7 @@ function postgresId(flag: '-u' | '-g'): number {
   return Number(result.stdout.trim());
 }
 
-export function startCluster({ dir, port, binDir }: ClusterOptions): Cluster {
+export function startCluster({ dir, port, binDir, env }: ClusterOptions): Cluster {
   // Creating the directory is what makes it ours: an existing one is never used or removed.
   try {
     mkdirSync(dir, { mode: 0o700 });
@@ -76,13 +78,13 @@ export function startCluster({ dir, port, binDir }: ClusterOptions): Cluster {
     run(join(binDir, 'initdb'), [
       '-D', data, '-U', ADMIN_USER, `--pwfile=${passwordFile}`,
       '--auth=scram-sha-256', '--encoding=UTF8', '--locale=C',
-    ]);
+    ], env);
     rmSync(passwordFile);
     run(pgCtl, [
       '-D', data, '-l', join(dir, 'server.log'), '-w', '-t', '60',
       '-o', `-p ${port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off`,
       'start',
-    ]);
+    ], env);
     return { port, adminUser: ADMIN_USER, adminPassword, stop };
   } catch (error) {
     stop();

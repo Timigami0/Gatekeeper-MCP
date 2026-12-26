@@ -1,4 +1,5 @@
-# EXAMPLE, NOT RUN: no Docker daemon was available. See deploy/README.md.
+# EXAMPLE, NOT TESTED: no Docker daemon was available, so neither the official postgres image
+# nor its entrypoint has run with this file. See deploy/README.md.
 # gatekeeper_analytics and gatekeeper_app each have a PostgreSQL server of their own, so that
 # running out of memory in the first cannot restart the second.
 services:
@@ -7,13 +8,30 @@ services:
     mem_limit: 1g
     # Equal to mem_limit: no swap.
     memswap_limit: 1g
-    # Address space per process, in KiB (512 MB), so that a runaway backend gets an error
-    # (SQLSTATE 53200) before the kernel kills anything. Set in the shell: Docker's own
-    # ulimit option has no address-space limit.
-    entrypoint: ["bash", "-c", 'ulimit -v 524288 && exec docker-entrypoint.sh "$$@"', "--"]
+    # Address space per process, in KiB (448 MB), so that a runaway backend gets an error
+    # (SQLSTATE 53200) before the kernel kills anything. Set in a shell: Docker's own ulimit
+    # option has no address-space limit. It is applied after the change to the postgres user:
+    # gosu, which the image's entrypoint would otherwise run under it, is a Go program and
+    # does not start with so little address space. The entrypoint then does not run as root,
+    # so what it needs root for is done first: reading the secret file and owning the data
+    # directory.
+    entrypoint:
+      - bash
+      - -c
+      - |
+        set -eu
+        POSTGRES_PASSWORD="$$(cat "$$POSTGRES_PASSWORD_FILE")"
+        export POSTGRES_PASSWORD
+        unset POSTGRES_PASSWORD_FILE
+        install -d -o postgres -g postgres -m 0700 "$$PGDATA"
+        exec gosu postgres bash -c 'ulimit -v 458752 && exec docker-entrypoint.sh "$$@"' -- "$$@"
+      - --
     command: ["postgres", "-c", "max_connections=10", "-c", "shared_buffers=128MB"]
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/analytics_admin_password
+      # Byte-order collation, which gatekeeper_analytics requires. Read by initdb on an empty
+      # volume only.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C"
     secrets: [analytics_admin_password]
     volumes: [analytics-data:/var/lib/postgresql/data]
 
@@ -23,6 +41,8 @@ services:
     memswap_limit: 1g
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/app_admin_password
+      # migrate.sh also creates an empty gatekeeper_analytics here, and db/roles.sql checks it.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C"
     secrets: [app_admin_password]
     volumes: [app-data:/var/lib/postgresql/data]
 

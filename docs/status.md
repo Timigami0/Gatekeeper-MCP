@@ -1,17 +1,17 @@
 # Status
 
-**Snapshot (Card 1.3, pass under the new acceptance rule: REJECTED once, stopped)**
+**Snapshot (Card 1.3: ACCEPTED; `reject_count` 1)**
 
 1. Task 0, Card 1.1 (`44b5d30`) and Card 1.2 (`932e191`) are accepted and pushed to `week1/foundation-core`.
-2. **Card 1.3 is not accepted.** Its latest changes are uncommitted and were rejected by an independent review (`reject_count` 1 for this pass). It was rejected four times before (see [Card 1.3](#card-13-narrowed-sql-guard)). The branch must not be merged past `932e191`.
-3. `b582798` (first design) and `b4617c8` (rejected redesign) are pushed backups of rejected code, not to be merged.
+2. **Card 1.3 is accepted.** An independent review accepted [the final fix round](#this-round-fixes-for-rejection-5-accepted).
+3. `b582798` (first design), `b4617c8` (rejected redesign) and `16240b2` (the last rejected state) are pushed backups of rejected code; none of them is a state to merge on its own.
 4. Card 2.1 is not started. Nothing is merged or deployed.
 
 ## Current state
 
 - Phase: Week 1 build. The docs were merged into `main` by the Overlord via PR #1 (merge commit `bec39c2`).
-- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 was rejected again and is stopped for an Overlord decision. Cards 2.1 to 4.3 are not started.
-- `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, then 2 (BLOCKED), reset to 0 by the Overlord for this pass, now 1. The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
+- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 passed independent review after five rejections. Cards 2.1 to 4.3 are not started.
+- `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, then 2 (BLOCKED), reset to 0 by the Overlord for this pass, now 1 (kept at 1 for the final fix round; a second rejection blocks the card). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
 - `scripts/check.sh`: exists since Card 1.1. `CLAUDE.md` section 12 still says it does not.
 - Docs review: Round 3 was **REJECTED** for two files. Round 4 was accepted after a one-line fix (see below).
 
@@ -23,10 +23,11 @@ These are decisions, not proposals.
 - **OP4:** `gatekeeper_approver` gets `SELECT`, `INSERT`, `UPDATE` on `tenant_audit_heads` (for `FOR UPDATE` chain locking) and `INSERT` only on `audit_events` (no `UPDATE`, `DELETE`, or `TRUNCATE`).
 - **DB1:** analytics is shared across tenants for the MVP.
 - **Card 1.3:** unblock it by narrowing the allowed SQL rather than patching the known holes. `reject_count` is reset to 0 for this attempt.
-- **Push cap:** 8 on `origin` `week1/foundation-core`, raised from 6. 6 are used; the 6th is the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
+- **Push cap:** 9 on `origin` `week1/foundation-core`, raised from 8 (and before that from 6). 8 are used; the 8th is the accepted Card 1.3 commit, the 7th is the backup `16240b2`, the 6th the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
 - **Card 1.3 acceptance rule** (`reject_count` reset to 0 for this pass):
   - `sqlGuard.ts` must block scope escapes outside the four analytics tables, huge-number and timeout calculation blowups, and known structural denial-of-service shapes, both new proofs of concept included.
   - Arbitrary PostgreSQL planner memory inside a memory-capped analytics database container or process is accepted as a contained infrastructure boundary, provided a runaway query fails cleanly without corrupting data or affecting `gatekeeper_app`.
+- **Collation:** `gatekeeper_analytics` must use collation `C` or `POSIX`, and the gateway fails closed otherwise. Accepted trade-off: **sorting is by bytes**, so every uppercase ASCII letter sorts before every lowercase one (`Zebra` before `apple`), and accented letters sort after `z`. `gatekeeper_app` is not affected.
 - **`lightningcss`** (MPL-2.0, development only, unmodified) is approved.
 - **Deferred:** edits to `CLAUDE.md` section 12 and to `docs/decisions.md`. The stale items are listed below.
 
@@ -51,7 +52,7 @@ Stale in `docs/decisions.md` (edits deferred by the Overlord):
 
 - ADR-002 status: the pin and PostgreSQL compatibility are TO VERIFY. The pin is `libpg-query` 16.8.3; PostgreSQL 17 was not run.
 - ADR-002 decision: it describes a guard that refuses only writing CTEs. Every CTE, subquery and set operation is now refused (see [Card 1.3](#card-13-narrowed-sql-guard)).
-- ADR-002 consequences, and OP8 in the register: operator, cast and type coverage is TO VERIFY. The guard now defines it as an allowlist (not yet accepted).
+- ADR-002 consequences, and OP8 in the register: operator, cast and type coverage is TO VERIFY. The guard now defines it as an allowlist (accepted with Card 1.3).
 - ADR-001 and ADR-002: the role SQL and the SQLSTATE precedence are TO VERIFY in Card 1.2. Card 1.2 ran them.
 - ADR-005 and OP9: SDK API names and client compatibility are TO VERIFY. What was observed is recorded below; Claude Code was not run. The header specification rules are still TO VERIFY.
 
@@ -193,7 +194,7 @@ SD1 is now resolved (query steps and their results require `read:db`). OP1 is re
 | --- | --- |
 | 1.1 | none open |
 | 1.2 | none open |
-| 1.3 | rejected, stopped for an Overlord decision, see [Card 1.3](#card-13-narrowed-sql-guard) |
+| 1.3 | accepted (`reject_count` 1), see [Card 1.3](#card-13-narrowed-sql-guard) |
 | 2.1 | OP10, OQ14, OQ15, OQ16, OQ21, SD2, SD3, DB5 |
 | 2.2 | OP5, OP8, OQ11, OQ13, OQ14, OQ15, OQ19, OQ20, OQ22, SD3, SD4, SD5, DB6 |
 | 2.3 | OP7, OQ15, OQ17, OP11 |
@@ -218,24 +219,58 @@ From a local run on PostgreSQL 16.16 (ephemeral cluster) with `bash scripts/chec
 | Outside a read-only transaction, those writes and DDL | `42501` | lines 210-225 |
 | Audit trigger on `UPDATE`, `DELETE`, `TRUNCATE` of `audit_events`, message `audit_events is append-only` | `42501` | lines 313-340 |
 
-Also seen: `SET TRANSACTION READ WRITE` was accepted inside `BEGIN READ ONLY` until the transaction had taken a snapshot. `src/db/pools.ts` takes one before any caller statement; after that the switch gives `25001` (lines 453-461).
+Also seen: `SET TRANSACTION READ WRITE` was accepted inside `BEGIN READ ONLY` until the transaction had taken a snapshot. `src/db/pools.ts` takes one before any caller statement; after that the switch gives `25001` (lines 489-497).
 
 NOT verified here: `57014`, PostgreSQL 17, Neon or any pooler.
 
 ## Card 1.3: narrowed SQL guard
 
-**Outcome of the current pass: REJECTED (`reject_count` 1). Stopped; the changes are uncommitted.**
+**Current state: ACCEPTED (`reject_count` 1). The final review accepted the fixes below.**
 
-### Rejection 5: review of this pass (open, nothing fixed yet)
+### Final review: ACCEPTED
+
+A fresh read-only reviewer found no blocking violation. In a copy of the tree: `scripts/check.sh` exit 0 (unit 692 of 692, integration 121 of 121), 12 mutations red then green, `memory-cap.sh` every expectation held, and the proof of concept through the query tool in 53 ms cold and 2 ms warm with collation `C` and ctype `en_US.UTF-8` (19.8 s then `57014` on an `en_US.UTF-8` database past the gateway). The compose example remains **NOT TESTED**.
+
+Known limits it recorded, none fixed:
+
+- `ALTER SCHEMA ... RENAME` takes no table lock, so an owner who swaps the `analytics` schema during a transaction can get past the collation check for that transaction.
+- A composite column type with an ICU attribute passes the check. It needs an owner to add the column, and the guard exposes no such column.
+- The administrator password stays in the PostgreSQL process environment in the compose example.
+- A failed `migrate.sh up` on a provisioned database leaves existing grants in place; the runtime check is what refuses queries then.
+
+### This round: fixes for rejection 5 (accepted)
+
+- **Byte-order collation.** Required: the database uses the libc provider with `datcollate` `C` or `POSIX` (an ICU database can report `C`), and every column of the four tables has the default, `C` or `POSIX` collation. `db/roles.sql` checks it before granting anything, so `migrate.sh up` fails. The gateway (`src/db/collationCheck.ts`, called by `src/db/pools.ts`) checks it in every read-only transaction, after taking an `ACCESS SHARE` lock on the four tables: a column can be altered while the gateway runs, and the lock keeps it from changing between the check and the statement. A refused transaction runs no statement of the caller and is logged with `ANALYTICS_COLLATION_UNSAFE`. The cost is one more round trip per request (the lock replaced the earlier `SELECT 1`).
+- **`COLLATE`.** The guard's node allowlist already refused every `COLLATE` clause; `src/policy/sqlGuard.ts` was not changed. Named tests now lock it.
+- **Compose entrypoint.** `ulimit -v` is applied after `gosu postgres`; the secret file is read and the data directory owned before that. The limit is now 448 MB (see below). `initdb` gets `--lc-collate=C`. **NOT TESTED with the official image or its entrypoint: Docker is unavailable.**
+- **Sizing.** The last review saw 3 analytics sessions (2 active) after oversized results, so [`deploy/`](../deploy/README.md) now counts 3 sessions for each gateway process.
+- **Setup note.** `db/bootstrap.sql` and `scripts/migrate.sh` were not changed. On a cluster whose default collation is not `C`, initialize it with `--lc-collate=C` or create `gatekeeper_analytics` so before `migrate.sh`. `migrate.sh` still assumes one server with both databases.
+- **Memory-cap test.** Scenario C now asserts its outcomes; a kill where `ulimit -v` is set fails the run.
+
+Run by the author of this round (PostgreSQL 16.16, not verified by a reviewer):
+
+- `bash scripts/check.sh`: unit 692 of 692 and integration 121 of 121 passed, `npm audit` found 0 vulnerabilities. The unit run includes 4000 generated and 4000 edited fuzz statements.
+- Through the query tool on a `C` database: the comparison proof of concept took 9 ms; sorting and grouping 2000 stored runs of about 2000 dashes took 18 to 57 ms (`tests/integration/collation.test.ts`, which requires under 1.5 s).
+- The same proof of concept sent straight to a server whose database uses `en_US.UTF-8` (built with `localedef`, used through `LOCPATH`): 19.3 s under a 3 s `statement_timeout`, ending with `57014`; 2 ms on `C`.
+- Mutations: each of the six collation conditions (provider, database collation, column; setup and runtime), the runtime call, the table lock, the `COLLATE` refusal, the place of `ulimit` in the compose script, and the scenario C assertion was loosened on its own; its test turned red, and green after a byte-identical restore.
+- `tests/manual/memory-cap.sh`: every expectation held.
+
+### Rejection 5: review of the previous pass
 
 The review found the scope, wide-number, F1, F2, `BETWEEN` and pool controls to hold, and the memory-cap test to be sound.
 
-| Finding | Observed | Proposed fix |
+| Finding | Observed | Fix proposed by the review |
 | --- | --- | --- |
 | B1, blocking: text comparison under a linguistic collation is slow on repeated characters and `statement_timeout` does not interrupt it. The guard accepts it, and nothing here requires a collation | `SELECT $1>$2 AS c0, ... c19` with two 2000-character parameters on `en_US.UTF-8`: 24.2 s by the review, 25.5 s reproduced by the orchestrator in `psql`, against a 3 s limit. `ORDER BY memo` reaches the same code. With collation `C`: 11 ms by the review | Require `C` collation for `gatekeeper_analytics`: checked in `db/roles.sql`, set in the compose example, documented, tested |
 | B2, blocking: `deploy/compose.example.yaml` probably cannot start its analytics server | Static Go programs fail under `ulimit -v 524288`; the image is believed to start through one (`gosu`). The image itself was not run | Apply the limit after the change of user |
 
-Minor, also open: F1 sent past the guard reached 873 MB with all rows on customer 5, so the 27 and 30 MB below hold only for the test data; the server briefly held 3 analytics sessions after oversized results; scenario C of the memory-cap test does not assert its kills; 879 MB was confirmed by a reviewer (878 MB); the F2 maximum was 2246 MB under a 2.5 GB address-space limit.
+Minor findings, as the review reported them:
+
+- The 27 and 30 MB for the proofs of concept sent past the guard (under [Memory and time](#memory-and-time)) hold only for the test data: with all rows on customer 5, F1 sent past the guard reached 873 MB and ended with `57014`.
+- F2 reached 2246 MB under a 2.5 GB address-space limit.
+- The 879 MB under [Still accepted](#still-accepted) was confirmed by a reviewer at 878 MB.
+- The server briefly held 3 analytics sessions (2 active) after oversized results. Now counted in the sizing.
+- Scenario C of the memory-cap test did not assert its kills. It does now.
 
 ### History: four rejections
 
@@ -282,17 +317,17 @@ The findings of the previous review were confirmed fixed. The measurements below
 | F2: always-true `ON` conditions make the planner hash a join of two tables, past `work_mem` | 1001 MB at 500 by 500 rows; the 2.2 GB test cap reached at 800 by 800, not analyzed | Refused twice over (join keys, `ON` contents), and `enable_hashjoin` is off |
 | F3: memory understated, `BETWEEN` runs its left operand twice | 1550 MB with one 22 MB cell: 20 plain copies plus 8 `lower(notes) BETWEEN ...` | Calls and text casts inside the left operand count twice, so 4 such terms at most |
 
-### This pass
+### The previous pass (rejected as rejection 5)
 
 - **Sorted `LIMIT`** (`MAX_SORTED_ROWS` = 1000). Without `ORDER BY` any size is accepted: the sorts that `DISTINCT` and `GROUP BY` use are not bounded by `LIMIT`, so they keep to `work_mem` and `temp_file_limit`. Without `LIMIT` and `OFFSET`, the outer limit of the wrapper (at most 101) bounds the sort.
 - **Join keys** (`JOIN_KEYS`): `orders.customer_id` = `customers.id`, `support_metrics.customer_id` = `customers.id`, `orders.customer_id` = `support_metrics.customer_id`, `customers.region` = `daily_revenue.region`. Each `ON` holds exactly one of them between the joined table and an earlier one. Every other top-level `AND` part is a qualified column compared with a literal or parameter (at most one cast).
 - **`enable_hashjoin` = off**, as a role setting and as `SET LOCAL` in each read-only transaction. It is a planner preference, not a prohibition.
 - **Analytics pool:** at most `ANALYTICS_POOL_MAX` = 2 sessions. A request waits at most `ANALYTICS_WAIT_TIMEOUT_MS` = 5000 ms (longer than the 3 s `statement_timeout`, so one queued behind a slow statement runs), then fails with `POOL_LIMIT`. The tool returns `QUERY_FAILED` and logs `POOL_LIMIT`. Idle sessions close after `ANALYTICS_IDLE_TIMEOUT_MS` = 10000 ms. The app pool is unchanged. The cap is per gateway process.
-- **Container boundary:** [`deploy/`](../deploy/README.md) requires a server of its own for `gatekeeper_analytics` with a hard memory limit, no swap, few connections and a per-process address-space limit. The compose file there was **not run**. `scripts/migrate.sh` still expects one server with both databases.
+- **Container boundary:** [`deploy/`](../deploy/README.md) requires a server of its own for `gatekeeper_analytics` with a hard memory limit, no swap, few connections and a per-process address-space limit. The compose file there was **not run** (changed again in [this round](#this-round-fixes-for-rejection-5-accepted), still not run). `scripts/migrate.sh` still expects one server with both databases.
 
 ### Still accepted
 
-- Memory of result columns times cell size: 20 copies of one 22 MB cell reached 879 MB (measured by the author of the redesign, not re-measured). Up to 4 `lower(...) BETWEEN` terms can add to it; that combination was not measured.
+- Memory of result columns times cell size: 20 copies of one 22 MB cell reached 879 MB (measured by the author of the redesign; a later reviewer measured 878 MB). Up to 4 `lower(...) BETWEEN` terms can add to it; that combination was not measured.
 - Whatever the planner does with accepted statements beyond the known shapes. The container limit contains it.
 - A cell size is set by whoever loads the data.
 
@@ -338,11 +373,11 @@ A wide number cannot reach arithmetic, `sum` or `avg`: these take only values th
 
 ### Memory and time
 
-The guard does not see the size of stored cells or the number of rows. Memory and the per-row cost of `LIKE` and text functions can grow with them, and `statement_timeout` is checked between rows, not inside `LIKE` or one row's arithmetic. Two worst-case `ILIKE` over 10 MB cells took about 1.1 to 1.5 s for three rows (measured by the author of the redesign).
+The guard does not see the size of stored cells or the number of rows. Memory and the per-row cost of `LIKE` and text functions can grow with them, and `statement_timeout` is checked between rows, not inside `LIKE` or one row's arithmetic. Two worst-case `ILIKE` over 10 MB cells took about 1.1 to 1.5 s for three rows (measured by the author of the redesign). The final review measured up to 2.25 s for one `ILIKE` over three cells of 10 million characters with ctype `en_US.UTF-8`.
 
-Measured in this pass (backend peak resident memory, PostgreSQL 16.16, `work_mem` 4 MB, 800 orders and 800 tickets of one customer with 1856-character cells, 5000 matching `daily_revenue` rows):
+Measured in the previous pass (backend peak resident memory, PostgreSQL 16.16, `work_mem` 4 MB, 800 orders and 800 tickets of one customer with 1856-character cells, 5000 matching `daily_revenue` rows):
 
-- Both proofs of concept, sent past the guard with the role settings: 27 MB and 30 MB, both ended with `53400` (temporary file limit).
+- Both proofs of concept, sent past the guard with the role settings: 27 MB and 30 MB, both ended with `53400` (temporary file limit). This holds for this test data only: a review reached 873 MB and `57014` with F1 and all rows on customer 5.
 - The nearest forms the guard accepts (the F1 columns at `LIMIT 1000` or none, the F2 conditions in `WHERE`, `DISTINCT` and `GROUP BY` with `LIMIT 25000`): 23 to 30 MB; three ended with `53400`.
 - Whether a hashed join of F2's shape stops at `temp_file_limit` or grows in memory depends on the hash of the repeated key: in a `psql` probe, keys 1, 2, 6 and 8 gave `53400`, keys 3, 4, 5 and 7 ran to `statement_timeout`. With key 3 it reached a 512 MB cgroup limit.
 
@@ -350,7 +385,7 @@ Measured in this pass (backend peak resident memory, PostgreSQL 16.16, `work_mem
 
 ### Memory-cap test
 
-`tests/manual/memory-cap.sh`, run by hand as root in this container (cgroup v1; not part of `check.sh`; a throwaway process first showed that the limit kills). Two PostgreSQL 16 clusters on ports 55441 and 55442: analytics inside a child cgroup limited to 512 MB without swap, app outside it. `migrate.sh` migrated both databases on each cluster and only the relevant one was used. Statements went through the real `createPools`; runaways bypassed the guard with hash joins on. The final run reported every expectation held.
+`tests/manual/memory-cap.sh`, run by hand as root in this container (cgroup v1; not part of `check.sh`; a throwaway process first showed that the limit kills). Two PostgreSQL 16 clusters on ports 55441 and 55442: analytics inside a child cgroup limited to 512 MB without swap, app outside it. `migrate.sh` migrated both databases on each cluster and only the relevant one was used. Statements went through the real `createPools`; runaways bypassed the guard with hash joins on. The final run reported every expectation held. The table is from the previous pass; the run of this round, with scenario C asserting, also held every expectation (A: the pool answered again after 116 and 115 ms; C with `ulimit -v`: `53200` for both, no kill, peak 294 MB).
 
 | Scenario | Observed |
 | --- | --- |
@@ -365,7 +400,7 @@ The `ulimit` protects only when the sessions that can run away fit under the lim
 
 ## Card 1.3 verification results
 
-`bash scripts/check.sh` in this pass, run by its author: unit 663 of 663 and integration 97 of 97 passed, `npm audit` found 0 vulnerabilities. Of the 8000 fuzz statements, 2421 generated and 150 edited ones were accepted and kept the invariants, which now include the join, sorted `LIMIT` and `BETWEEN` rules. 21 mutations of the new controls each turned a test red and green again after a byte-identical restore. No reviewer has verified these. The rest of this section records the redesign before this pass.
+`bash scripts/check.sh` in the previous pass, run by its author: unit 663 of 663 and integration 97 of 97 passed, `npm audit` found 0 vulnerabilities. Of the 8000 fuzz statements, 2421 generated and 150 edited ones were accepted and kept the invariants, which now include the join, sorted `LIMIT` and `BETWEEN` rules. 21 mutations of the new controls each turned a test red and green again after a byte-identical restore. No reviewer has verified these. The figures of the current round are [above](#this-round-fixes-for-rejection-5-accepted). The rest of this section records the redesign before the previous pass.
 
 From local runs with Node 22.24.0 on ephemeral PostgreSQL 16 clusters. They record observations and close no gate. Source paths are under `node_modules/`.
 
@@ -439,9 +474,9 @@ Observed in `tests/integration/transports.test.ts`, with `legacy: 'reject'`:
 Not built or not accepted:
 
 - PostgreSQL 17, Neon or any pooler, a real TLS connection, Node 26, and CI.
-- SQL guard, read tools, manifest digest, stdio and HTTP transports, stateless handling, header parity, and legacy handshake rejection: run locally, not yet accepted.
-- Memory limits in real containers or cgroup v2, the compose file in `deploy/`, large tables, several gateway processes, and more than 2 sessions on the server.
-- Whether a session dropped by the gateway (oversized result) can briefly exist on the server beside 2 new ones.
+- The compose file in `deploy/`: the official `postgres:16` image and its entrypoint did not run (no Docker). Only its shell script ran, with stand-ins for `gosu`, `install` and the entrypoint. The 448 MB `ulimit` with 128 MB `shared_buffers` was not measured.
+- Memory limits in real containers or cgroup v2, large tables, several gateway processes, and more than 2 active sessions on the server.
+- The collation check on PostgreSQL 17 (its builtin provider is refused by the condition, but was not run).
 - Auth, token create and revoke, scopes, tenancy, rate limits, redaction, and the audit hash chain.
 - Injection telemetry is not built.
 - Task tools, approval and cancel CLIs, and the bounded runner.

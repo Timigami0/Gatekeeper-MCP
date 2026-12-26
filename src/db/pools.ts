@@ -6,6 +6,7 @@ import type { Duplex } from 'node:stream';
 import pg from 'pg';
 import type { Config } from '../config/env.js';
 import type { Logger } from '../log/logger.js';
+import { assertByteOrderCollation, LOCK_ANALYTICS_TABLES } from './collationCheck.js';
 
 export type ReadOnlyQuery = <R extends pg.QueryResultRow = pg.QueryResultRow>(
   text: string,
@@ -36,8 +37,8 @@ const BEGIN_READ_ONLY = [
   "SET LOCAL work_mem = '4MB'",
   'SET LOCAL max_parallel_workers_per_gather = 0',
   'SET LOCAL enable_hashjoin = off',
-  // Takes the snapshot. Until then, SET TRANSACTION READ WRITE would still be accepted.
-  'SELECT 1',
+  // Before the collation check, which has to stay true for the whole transaction.
+  LOCK_ANALYTICS_TABLES,
 ];
 
 // Command tags of statements that end the transaction (END reports COMMIT, ABORT reports
@@ -143,6 +144,9 @@ function analyticsDb(pool: pg.Pool, logger: Logger): AnalyticsDb {
       let broken = true;
       try {
         for (const statement of BEGIN_READ_ONLY) await client.query(statement);
+        // Fails closed: the callback does not run. Its query also takes the snapshot, until
+        // which SET TRANSACTION READ WRITE would still be accepted.
+        await assertByteOrderCollation(client);
         const value = await work(<R extends pg.QueryResultRow>(text: string, values: readonly unknown[] = []) => {
           // One at a time, so each result is checked before the next statement is sent.
           const next = previous.then(() => send<R>(text, values));

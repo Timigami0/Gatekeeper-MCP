@@ -5,6 +5,32 @@
 --
 -- Undo: `scripts/migrate.sh roles-down` (db/roles.undo.sql).
 
+-- First, so that nothing is granted on a database that fails it. gatekeeper_analytics must
+-- compare text byte by byte: under a linguistic collation one comparison can run for many
+-- seconds, past statement_timeout. The gateway repeats this check (src/db/collationCheck.ts).
+\connect gatekeeper_analytics
+DO $$
+BEGIN
+  -- The provider as well: an ICU database can report datcollate 'C'.
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database
+                  WHERE datname = pg_catalog.current_database()
+                    AND datlocprovider = 'c'
+                    AND datcollate IN ('C', 'POSIX')) THEN
+    RAISE EXCEPTION 'ANALYTICS_COLLATION_UNSAFE: gatekeeper_analytics must use the libc provider with collation C or POSIX';
+  END IF;
+  -- Provider 'd' is the database default, checked above.
+  IF EXISTS (SELECT 1
+               FROM pg_catalog.pg_attribute a
+               JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation
+              WHERE a.attrelid = ANY (ARRAY['analytics.customers', 'analytics.orders',
+                      'analytics.support_metrics', 'analytics.daily_revenue']::pg_catalog.regclass[])
+                AND a.attnum > 0 AND NOT a.attisdropped
+                AND NOT (l.collprovider = 'd' OR (l.collprovider = 'c' AND l.collcollate IN ('C', 'POSIX')))) THEN
+    RAISE EXCEPTION 'ANALYTICS_COLLATION_UNSAFE: a column of an analytics table has a collation other than C or POSIX';
+  END IF;
+END;
+$$;
+
 \connect gatekeeper_app
 BEGIN;
 

@@ -183,7 +183,7 @@ done
 echo '== C with ulimit -v'
 : >"$WORK/analytics.log"
 start_cluster analytics "$ANALYTICS_PORT" "$CG" "$VLIMIT_KB"
-drive accepted large
+drive accepted large ulimit
 server_notes analytics
 stop_cluster analytics
 

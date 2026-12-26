@@ -55,6 +55,40 @@ async function bound(limit: number, sql: (n: number) => Case): Promise<void> {
   expect(await run(past, pastParams), past).toBe(REJECTED);
 }
 
+// A query must not leave the byte-order collation of the database: see src/db/collationCheck.ts.
+describe('mcp05_sql_guard_rejected: every COLLATE clause', () => {
+  const join = 'FROM customers c JOIN orders o ON o.customer_id = c.id';
+  rejects([
+    'SELECT name COLLATE "en_US" FROM customers',
+    'SELECT name COLLATE "C" FROM customers',
+    'SELECT name COLLATE "POSIX" FROM customers',
+    'SELECT name COLLATE "default" FROM customers',
+    'SELECT name COLLATE pg_catalog."C" FROM customers',
+    'SELECT name COLLATE pg_catalog."default" FROM customers',
+    'SELECT name COLLATE pg_catalog."en_US" AS n FROM customers',
+    ["SELECT $1 COLLATE \"en_US\" > $2", 2],
+    'SELECT id FROM customers WHERE name COLLATE "en_US" > \'a\'',
+    'SELECT id FROM customers WHERE name > \'a\' COLLATE "en_US"',
+    `SELECT c.id ${join} AND c.name COLLATE "en_US" > 'a'`,
+    `SELECT c.id FROM customers c JOIN daily_revenue d ON c.region COLLATE "en_US" = d.region`,
+    'SELECT name FROM customers ORDER BY name COLLATE "en_US"',
+    'SELECT name FROM customers ORDER BY name COLLATE "en_US" DESC LIMIT 10',
+    'SELECT count(*) FROM customers GROUP BY name COLLATE "en_US"',
+    'SELECT region FROM customers GROUP BY region HAVING region COLLATE "en_US" > \'a\'',
+    'SELECT CASE WHEN name COLLATE "en_US" > \'a\' THEN 1 END FROM customers',
+    'SELECT CASE WHEN id > 1 THEN name COLLATE "en_US" END FROM customers',
+    'SELECT coalesce(notes COLLATE "en_US", name) FROM customers',
+    'SELECT length(name COLLATE "en_US") FROM customers',
+    'SELECT count(name COLLATE "en_US") FROM customers',
+    'SELECT count(*) FILTER (WHERE name COLLATE "en_US" > \'a\') FROM customers',
+    'SELECT \'a\'::text COLLATE "en_US"',
+    'SELECT id FROM customers WHERE name LIKE \'a%\' COLLATE "en_US"',
+    'SELECT id FROM customers WHERE name COLLATE "en_US" IN (\'a\')',
+    'SELECT id FROM customers WHERE name COLLATE "en_US" BETWEEN \'a\' AND \'b\'',
+    'SELECT id FROM customers WHERE name COLLATE "en_US" IS NULL',
+  ]);
+});
+
 describe('mcp05_sql_guard_rejected: statements', () => {
   rejects([
     '',
