@@ -141,7 +141,7 @@ it('never reads approver or token-admin variables', () => {
     },
   );
   loadConfig(env);
-  expect([...reads].sort()).toEqual([...REQUIRED, 'NODE_ENV'].sort());
+  expect([...reads].sort()).toEqual([...REQUIRED, 'APPROVAL_INBOX_DIR', 'NODE_ENV'].sort());
 });
 
 describe('boot', () => {

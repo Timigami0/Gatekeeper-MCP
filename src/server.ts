@@ -5,7 +5,17 @@ import type pg from 'pg';
 import type { Principal } from './auth/principal.js';
 import type { AnalyticsDb } from './db/pools.js';
 import type { Logger } from './log/logger.js';
-import { AUDIT_UNAVAILABLE, hashArgs, recentAudit, writeAudit } from './policy/audit.js';
+import {
+  AUDIT_UNAVAILABLE,
+  AuditUnavailableError,
+  appendAuditInTransaction,
+  hashArgs,
+  inTransaction,
+  recentAudit,
+  withPoolClient,
+  writeAudit,
+  type AuditEvent,
+} from './policy/audit.js';
 import {
   RESOURCES,
   SERVER_INFO,
@@ -18,12 +28,19 @@ import { takeToken } from './policy/rateLimit.js';
 import { dbListSchema } from './tools/dbListSchema.js';
 import { dbQueryReadonly } from './tools/dbQueryReadonly.js';
 import { refused, type ToolOutcome } from './tools/result.js';
+import { taskEnqueue } from './tools/taskEnqueue.js';
+import { taskGetStatus } from './tools/taskGetStatus.js';
+import { taskRequestAction } from './tools/taskRequestAction.js';
 
 export interface ServerDeps {
   readonly analytics: AnalyticsDb;
   readonly app: pg.Pool;
   readonly auditKey: Buffer;
   readonly logger: Logger;
+  /** APPROVAL_INBOX_DIR. Without it, approval requests are refused. */
+  readonly inboxDir?: string | undefined;
+  /** A pause for tests, right after task_request_action has locked the task row. */
+  readonly afterTaskLock?: () => Promise<void>;
 }
 
 /** Without this the SDK logs through the global logger, whose debug level writes to stdout. */
@@ -39,7 +56,11 @@ interface Audited {
   readonly riskFlags?: readonly string[];
 }
 
-export function buildServer({ analytics, app, auditKey, logger }: ServerDeps, principal: Principal): McpServer {
+/** One gatekeeper_app transaction holding a write and the audit row for it. */
+export type Transact<T> = (work: (client: pg.ClientBase) => Promise<T>) => Promise<T>;
+
+export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
+  const { analytics, app, auditKey, logger } = deps;
   const server = new McpServer(SERVER_INFO, {
     capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
     logger: sdkLogger(logger),
@@ -62,58 +83,110 @@ export function buildServer({ analytics, app, auditKey, logger }: ServerDeps, pr
 
   /**
    * Every call goes through here: rate limit, scope, work, then its audit row. The result
-   * leaves only if that row was committed. Refused calls are audited too (SD3).
+   * leaves only if that row was committed. Refused calls are audited too (SD3). A write
+   * instead commits its audit row in its own transaction, through `transact`.
    */
   async function audited<T extends Audited>(
     toolName: string,
     args: unknown,
     permitted: boolean,
-    work: () => Promise<T>,
+    work: (transact: Transact<T>) => Promise<T>,
     refuse: (code: string) => T,
   ): Promise<T> {
     const started = process.hrtime.bigint();
     const traceId = randomUUID();
+    const eventFor = (done: T): AuditEvent => ({
+      traceId,
+      tenantId: principal.tenantId,
+      actorId: principal.actorId,
+      tokenId: principal.tokenId,
+      toolName,
+      argsHmac: hashArgs(auditKey, args),
+      durationMs: Number((process.hrtime.bigint() - started) / 1_000_000n),
+      outcome: done.outcome,
+      riskFlags: done.riskFlags ?? [],
+    });
+    // The result whose audit row is already committed, if there is one.
+    let recorded: T | undefined;
+    const transact: Transact<T> = async (write) => {
+      const written = await withPoolClient(app, (client) =>
+        inTransaction(client, async () => {
+          const result = await write(client);
+          try {
+            await appendAuditInTransaction(client, auditKey, eventFor(result));
+          } catch (error) {
+            throw new AuditUnavailableError(error);
+          }
+          return result;
+        }),
+      );
+      recorded = written;
+      return written;
+    };
+    const unavailable = (error: unknown): T => {
+      // The SQLSTATE alone: a database message can quote the row.
+      const { cause } = error as { cause?: { code?: unknown } };
+      logger.error('audit unavailable', { tool: toolName, code: cause?.code });
+      return refuse(AUDIT_UNAVAILABLE);
+    };
+
     const stop = await stopCode(permitted);
     let done: T;
     if (stop !== undefined) {
       done = refuse(stop);
     } else {
       try {
-        done = await work();
+        done = await work(transact);
       } catch (error) {
+        // The write was rolled back with its audit row.
+        if (error instanceof AuditUnavailableError) return unavailable(error);
         logger.error('call failed', { tool: toolName, code: (error as { code?: unknown }).code });
         done = refuse('INTERNAL_ERROR');
       }
     }
+    if (done === recorded) return done;
     try {
-      await writeAudit(app, auditKey, {
-        traceId,
-        tenantId: principal.tenantId,
-        actorId: principal.actorId,
-        tokenId: principal.tokenId,
-        toolName,
-        argsHmac: hashArgs(auditKey, args),
-        durationMs: Number((process.hrtime.bigint() - started) / 1_000_000n),
-        outcome: done.outcome,
-        riskFlags: done.riskFlags ?? [],
-      });
+      await writeAudit(app, auditKey, eventFor(done));
     } catch (error) {
-      // The SQLSTATE alone: a database message can quote the row.
-      const { cause } = error as { cause?: { code?: unknown } };
-      logger.error('audit unavailable', { tool: toolName, code: cause?.code });
-      return refuse(AUDIT_UNAVAILABLE);
+      return unavailable(error);
     }
     return done;
   }
 
-  const tool = async (name: string, args: unknown, permitted: boolean, work: () => Promise<ToolOutcome>) =>
-    (await audited(name, args, permitted, work, refused)).result;
+  const tool = async (
+    name: string,
+    args: unknown,
+    permitted: boolean,
+    work: (transact: Transact<ToolOutcome>) => Promise<ToolOutcome>,
+  ) => (await audited(name, args, permitted, work, refused)).result;
 
   server.registerTool('db_list_schema', TOOLS.db_list_schema, async (args) =>
     tool('db_list_schema', args, has('read:db'), () => dbListSchema(analytics, logger)),
   );
   server.registerTool('db_query_readonly', TOOLS.db_query_readonly, async (args) =>
     tool('db_query_readonly', args, has('read:db'), () => dbQueryReadonly(args, analytics, logger)),
+  );
+  server.registerTool('task_enqueue', TOOLS.task_enqueue, async (args) => {
+    // SD1 and OP5: analytics steps and export proposals need read:db as well.
+    const needsDb = args.steps.some(
+      (step) =>
+        step.type === 'QUERY_ANALYTICS' ||
+        (step.type === 'PROPOSE_ACTION' && step.actionType === 'EXPORT_CSV_DRYRUN'),
+    );
+    return tool('task_enqueue', args, has('write:task') && (!needsDb || has('read:db')), (transact) =>
+      taskEnqueue(args, principal, transact),
+    );
+  });
+  server.registerTool('task_get_status', TOOLS.task_get_status, async (args) =>
+    tool('task_get_status', args, has('read:task'), () => taskGetStatus(args, principal, app)),
+  );
+  server.registerTool('task_request_action', TOOLS.task_request_action, async (args) =>
+    tool(
+      'task_request_action',
+      args,
+      has('write:task') && (args.actionType !== 'EXPORT_CSV_DRYRUN' || has('read:db')),
+      (transact) => taskRequestAction(args, { ...deps, principal, transact }),
+    ),
   );
 
   /** A JSON resource that is never cached. A refusal is a protocol error carrying the code. */

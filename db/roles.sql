@@ -92,6 +92,10 @@ GRANT UPDATE (last_seq, head_hash) ON tenant_audit_heads TO gatekeeper_approver;
 GRANT SELECT ON tenants, api_tokens TO gatekeeper_token_admin;
 GRANT INSERT ON api_tokens TO gatekeeper_token_admin;
 GRANT UPDATE (revoked_at) ON api_tokens TO gatekeeper_token_admin;
+-- token:create and token:revoke are audited: append a row and advance the chain head.
+GRANT INSERT ON audit_events TO gatekeeper_token_admin;
+GRANT SELECT ON tenant_audit_heads TO gatekeeper_token_admin;
+GRANT UPDATE (last_seq, head_hash) ON tenant_audit_heads TO gatekeeper_token_admin;
 
 COMMIT;
 

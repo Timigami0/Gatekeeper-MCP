@@ -129,6 +129,8 @@ describe('scripts/check.sh', () => {
     const write = 'process.stdout.write("x");\n';
     expect(runCheck({ source: { 'src/transports/stdio.ts': write } }).status).toBe(0);
     expect(runCheck({ source: { 'src/other/stdio.ts': write } }).status).not.toBe(0);
+    // The operator CLIs are not exempt: they print to stderr.
+    expect(runCheck({ source: { 'src/cli/approve.ts': write } }).status).not.toBe(0);
   });
 });
 

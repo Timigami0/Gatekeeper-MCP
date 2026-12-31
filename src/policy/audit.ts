@@ -82,6 +82,23 @@ export async function inTransaction<T>(client: pg.ClientBase, work: () => Promis
   }
 }
 
+/** Runs `work` on a pool connection of its own. A connection is reused only after success. */
+export async function withPoolClient<T>(pool: pg.Pool, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  // A connection lost between two statements is also reported by the next one.
+  const ignore = () => {};
+  client.on('error', ignore);
+  let broken = true;
+  try {
+    const value = await work(client);
+    broken = false;
+    return value;
+  } finally {
+    client.off('error', ignore);
+    client.release(broken);
+  }
+}
+
 /**
  * Appends to the tenant's chain inside the caller's open transaction, so that a write and its
  * audit row commit together. Call it after the write: the head row stays locked until commit.
@@ -129,18 +146,7 @@ export function appendAudit(client: pg.ClientBase, key: Buffer, event: AuditEven
 /** Appends one event in a transaction of its own. Any failure is AUDIT_UNAVAILABLE. */
 export async function writeAudit(pool: pg.Pool, key: Buffer, event: AuditEvent): Promise<void> {
   try {
-    const client = await pool.connect();
-    // A connection lost between two statements is also reported by the next one.
-    const ignore = () => {};
-    client.on('error', ignore);
-    let broken = true;
-    try {
-      await appendAudit(client, key, event);
-      broken = false;
-    } finally {
-      client.off('error', ignore);
-      client.release(broken);
-    }
+    await withPoolClient(pool, (client) => appendAudit(client, key, event));
   } catch (error) {
     throw new AuditUnavailableError(error);
   }
@@ -164,7 +170,9 @@ interface AuditRow {
 
 const COLUMNS = `tenant_id, seq, trace_id, actor_id, token_id, tool_name, args_hmac, duration_ms,
   outcome, risk_flags, prev_hash, row_hash,
-  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at`;
+  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    -- YYYY prints 1 BC as 0001, like 1 AD. Only such dates get the suffix, so no hash changes.
+    || CASE WHEN EXTRACT(YEAR FROM created_at AT TIME ZONE 'UTC') < 1 THEN ' BC' ELSE '' END AS created_at`;
 
 /** The newest rows of one tenant, oldest of them first. The token id is not returned. */
 export async function recentAudit(db: Pick<pg.Pool, 'query'>, tenantId: string) {

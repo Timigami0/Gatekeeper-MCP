@@ -343,6 +343,9 @@ describe('Inspector CLI smoke over stdio', () => {
     expect((JSON.parse(listed.stdout) as { tools: { name: string }[] }).tools.map((t) => t.name)).toEqual([
       'db_list_schema',
       'db_query_readonly',
+      'task_enqueue',
+      'task_get_status',
+      'task_request_action',
     ]);
     const called = inspect('modern', '--method', 'tools/call', '--tool-name', 'db_query_readonly', '--tool-arg', 'sql=SELECT 3 AS three');
     expect(called.status, called.stderr).toBe(0);

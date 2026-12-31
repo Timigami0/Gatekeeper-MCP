@@ -10,6 +10,9 @@
   "scripts": {
     "check": "bash scripts/check.sh",
     "start:stdio": "tsx src/transports/stdio.ts",
+    "token:create": "tsx src/cli/tokenCreate.ts",
+    "token:revoke": "tsx src/cli/tokenRevoke.ts",
+    "approve": "tsx src/cli/approve.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."

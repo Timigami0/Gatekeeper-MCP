@@ -355,6 +355,33 @@ describe('verifyChain and the head', () => {
     expect(await check(tenantId)).toEqual({ ok: false, seq });
   });
 
+  it.each([
+    ['last_seq advanced with head_hash kept', 'last_seq = 4', 4],
+    ['head_hash altered with the count unchanged', "head_hash = decode(repeat('00', 32), 'hex')", 4],
+  ])('fails for %s', async (_label, change, seq) => {
+    const tenantId = await chainOf(3);
+    await admin(`UPDATE tenant_audit_heads SET ${change} WHERE tenant_id = $1`, [tenantId]);
+    expect(await check(tenantId)).toEqual({ ok: false, seq });
+  });
+
+  it('tells a date before year 1 from the same date after it', async () => {
+    const tenantId = await chainOf(3);
+    await admin('ALTER TABLE audit_events DISABLE TRIGGER audit_events_no_update_delete');
+    try {
+      // The same month, day and time of day, with the same year number, but BC.
+      const moved = await admin(
+        `UPDATE audit_events
+            SET created_at = ((created_at AT TIME ZONE 'UTC')::text || ' BC')::timestamp AT TIME ZONE 'UTC'
+          WHERE tenant_id = $1 AND seq = 2`,
+        [tenantId],
+      );
+      expect(moved.rowCount).toBe(1);
+    } finally {
+      await admin('ALTER TABLE audit_events ENABLE TRIGGER audit_events_no_update_delete');
+    }
+    expect(await check(tenantId)).toEqual({ ok: false, seq: 2 });
+  });
+
   it('is not tripped by an append that commits while it runs', async () => {
     const tenantId = await chainOf(2);
     const result = await withClient(connection('gatekeeper_app'), (client) => {

@@ -73,6 +73,8 @@ const EXPECTED: Record<Role, Record<string, TableGrants>> = {
   gatekeeper_token_admin: {
     'public.tenants': read,
     'public.api_tokens': { select: true, insert: true, update: ['revoked_at'] },
+    'public.audit_events': { insert: true },
+    'public.tenant_audit_heads': { select: true, update: ['last_seq', 'head_hash'] },
   },
 };
 
@@ -297,6 +299,10 @@ describe('role grants', () => {
         VALUES ('${tenantId}', 'a', '${sha()}', '{read:db}', now())`;
       expect(await probe(client, insert)).toBe('ok');
       expect(await probe(client, 'UPDATE api_tokens SET revoked_at = now()')).toBe('ok');
+      // What auditing token:create and token:revoke takes, and no more.
+      expect(await probe(client, 'SELECT last_seq FROM tenant_audit_heads FOR UPDATE')).toBe('ok');
+      expect(await probe(client, insertAudit(2))).toBe('ok');
+      expect(await probe(client, 'SELECT seq FROM audit_events')).toBe(DENIED);
     });
   });
 
