@@ -75,7 +75,7 @@ const answer = async (response: Response) =>
   [response.status, ((await response.json()) as { error?: { code: number } }).error?.code] as const;
 
 describe('Streamable HTTP', () => {
-  it('denies every request by default: there is no authentication yet', async () => {
+  it('denies every request without a token that is in api_tokens', async () => {
     let built = 0;
     const handler = handlerWith({ build: (...args) => ((built += 1), buildServer(...args)) });
     for (const request of [

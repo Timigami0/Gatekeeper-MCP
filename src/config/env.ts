@@ -3,6 +3,7 @@
  * every variable must be present and strong. Errors name the variable and never
  * carry its value. Approver and token-admin variables are never read here.
  */
+import { isIP } from 'node:net';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SCOPES, type Principal, type Scope } from '../auth/principal.js';
@@ -202,4 +203,55 @@ export function loadStdioPrincipal(env: Env): Principal {
     throw new ConfigError(problems);
   }
   return Object.freeze({ tenantId, actorId, tokenId: null, scopes });
+}
+
+export interface HttpConfig {
+  readonly host: string;
+  readonly port: number;
+  /** Host and Origin hostnames that are served, without ports. IPv6 in brackets. */
+  readonly allowedHosts: readonly string[];
+  readonly allowedOrigins: readonly string[];
+}
+
+export const DEFAULT_HTTP_HOST = '127.0.0.1';
+export const DEFAULT_HTTP_PORT = 3000;
+export const LOOPBACK_HOSTNAMES: readonly string[] = ['localhost', '127.0.0.1', '[::1]'];
+
+const HOSTNAME = /^(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$/i;
+
+const isLoopback = (host: string): boolean => host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
+
+/**
+ * Where the HTTP transport listens and which names it answers to. A set value is checked the
+ * same way in every mode. Unset, it listens on loopback only and serves loopback names only;
+ * any other address needs both allowlists to be written out.
+ */
+export function loadHttpConfig(env: Env): HttpConfig {
+  const problems: string[] = [];
+  const given = (name: string): string | undefined => (env[name] === '' ? undefined : env[name]);
+
+  const host = given('GATEKEEPER_HTTP_HOST') ?? DEFAULT_HTTP_HOST;
+  if (isIP(host) === 0) problems.push('GATEKEEPER_HTTP_HOST must be an IP address');
+
+  const rawPort = given('GATEKEEPER_HTTP_PORT') ?? String(DEFAULT_HTTP_PORT);
+  const port = /^[0-9]{1,5}$/.test(rawPort) ? Number(rawPort) : -1;
+  if (port < 0 || port > 65_535) problems.push('GATEKEEPER_HTTP_PORT must be an integer from 0 to 65535');
+
+  const names = (name: string): readonly string[] => {
+    const raw = given(name);
+    if (raw === undefined) {
+      if (!isLoopback(host)) problems.push(`${name} is required when the address is not loopback`);
+      return LOOPBACK_HOSTNAMES;
+    }
+    const items = raw.split(',');
+    if (!items.every((item) => HOSTNAME.test(item))) {
+      problems.push(`${name} must be a comma-separated list of hostnames without ports`);
+    }
+    return items.map((item) => item.toLowerCase());
+  };
+  const allowedHosts = names('GATEKEEPER_HTTP_ALLOWED_HOSTS');
+  const allowedOrigins = names('GATEKEEPER_HTTP_ALLOWED_ORIGINS');
+
+  if (problems.length > 0) throw new ConfigError(problems);
+  return Object.freeze({ host, port, allowedHosts, allowedOrigins });
 }

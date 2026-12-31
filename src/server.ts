@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { McpServer, ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import type pg from 'pg';
+import type { z } from 'zod';
 import type { Principal } from './auth/principal.js';
 import type { AnalyticsDb } from './db/pools.js';
 import type { Logger } from './log/logger.js';
@@ -39,6 +40,8 @@ export interface ServerDeps {
   readonly logger: Logger;
   /** APPROVAL_INBOX_DIR. Without it, approval requests are refused. */
   readonly inboxDir?: string | undefined;
+  /** Told the outcome of each call that reached this server, so that HTTP can set a status. */
+  readonly onOutcome?: (outcome: string) => void;
   /** A pause for tests, right after task_request_action has locked the task row. */
   readonly afterTaskLock?: () => Promise<void>;
 }
@@ -58,6 +61,16 @@ interface Audited {
 
 /** One gatekeeper_app transaction holding a write and the audit row for it. */
 export type Transact<T> = (work: (client: pg.ClientBase) => Promise<T>) => Promise<T>;
+
+/** Rejected arguments are unbounded in depth, and too deep a value cannot be encoded. */
+function hashable(value: unknown): unknown {
+  try {
+    canonicalJson(value);
+    return value;
+  } catch {
+    return 'UNENCODABLE_ARGUMENTS';
+  }
+}
 
 export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
   const { analytics, app, auditKey, logger } = deps;
@@ -87,6 +100,14 @@ export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
    * instead commits its audit row in its own transaction, through `transact`.
    */
   async function audited<T extends Audited>(
+    ...call: Parameters<typeof runAudited<T>>
+  ): Promise<T> {
+    const done = await runAudited<T>(...call);
+    deps.onOutcome?.(done.outcome);
+    return done;
+  }
+
+  async function runAudited<T extends Audited>(
     toolName: string,
     args: unknown,
     permitted: boolean,
@@ -160,13 +181,38 @@ export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
     work: (transact: Transact<ToolOutcome>) => Promise<ToolOutcome>,
   ) => (await audited(name, args, permitted, work, refused)).result;
 
-  server.registerTool('db_list_schema', TOOLS.db_list_schema, async (args) =>
+  /**
+   * The SDK refuses arguments that fail the schema before any handler runs. For a token caller
+   * such a call still goes through `audited`: it costs one call of the bucket and leaves a row.
+   * A handler never runs for it, so no call is charged twice. stdio is left as it was.
+   */
+  function checked<C extends { inputSchema: z.ZodType }>(name: keyof typeof TOOLS, config: C, permitted: boolean): C {
+    if (principal.tokenId === null) return config;
+    const standard = config.inputSchema['~standard'];
+    const validate = async (value: unknown) => {
+      const result = await standard.validate(value);
+      if (result.issues !== undefined) {
+        await audited<Audited>(
+          name,
+          hashable(value),
+          permitted,
+          async () => ({ outcome: 'INVALID_ARGUMENTS' }),
+          (code) => ({ outcome: code }),
+        );
+      }
+      return result;
+    };
+    // Everything else, the listed JSON schema included, is the schema's own.
+    return { ...config, inputSchema: { '~standard': { ...standard, validate } } as unknown as C['inputSchema'] };
+  }
+
+  server.registerTool('db_list_schema', checked('db_list_schema', TOOLS.db_list_schema, has('read:db')), async (args) =>
     tool('db_list_schema', args, has('read:db'), () => dbListSchema(analytics, logger)),
   );
-  server.registerTool('db_query_readonly', TOOLS.db_query_readonly, async (args) =>
+  server.registerTool('db_query_readonly', checked('db_query_readonly', TOOLS.db_query_readonly, has('read:db')), async (args) =>
     tool('db_query_readonly', args, has('read:db'), () => dbQueryReadonly(args, analytics, logger)),
   );
-  server.registerTool('task_enqueue', TOOLS.task_enqueue, async (args) => {
+  server.registerTool('task_enqueue', checked('task_enqueue', TOOLS.task_enqueue, has('write:task')), async (args) => {
     // SD1 and OP5: analytics steps and export proposals need read:db as well.
     const needsDb = args.steps.some(
       (step) =>
@@ -177,10 +223,10 @@ export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
       taskEnqueue(args, principal, transact),
     );
   });
-  server.registerTool('task_get_status', TOOLS.task_get_status, async (args) =>
+  server.registerTool('task_get_status', checked('task_get_status', TOOLS.task_get_status, has('read:task')), async (args) =>
     tool('task_get_status', args, has('read:task'), () => taskGetStatus(args, principal, app)),
   );
-  server.registerTool('task_request_action', TOOLS.task_request_action, async (args) =>
+  server.registerTool('task_request_action', checked('task_request_action', TOOLS.task_request_action, has('write:task')), async (args) =>
     tool(
       'task_request_action',
       args,
