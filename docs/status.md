@@ -1,16 +1,19 @@
 # Status
 
-**Snapshot (Card 1.3: ACCEPTED; `reject_count` 1)**
+**Snapshot**
 
-1. Task 0, Card 1.1 (`44b5d30`) and Card 1.2 (`932e191`) are accepted and pushed to `week1/foundation-core`.
-2. **Card 1.3 is accepted.** An independent review accepted [the final fix round](#this-round-fixes-for-rejection-5-accepted).
-3. `b582798` (first design), `b4617c8` (rejected redesign) and `16240b2` (the last rejected state) are pushed backups of rejected code; none of them is a state to merge on its own.
-4. Card 2.1 is not started. Nothing is merged or deployed.
+1. Week 1 (Task 0, Cards 1.1 to 1.3) is done.
+2. PR #2 is squash-merged into `main` (`6d415dc`).
+3. [Week 2 day run](#week-2-run) in progress on `week2/policy-hitl-http`.
+4. No Week 2 work is recorded as done. Nothing is deployed.
+5. Limits: 6 pushes, no tags, merge or deploy; stop before Card 3.1.
 
 ## Current state
 
-- Phase: Week 1 build. The docs were merged into `main` by the Overlord via PR #1 (merge commit `bec39c2`).
-- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 passed independent review after five rejections. Cards 2.1 to 4.3 are not started.
+- Phase: Week 2 day run, in progress.
+- Merged: the docs via PR #1 (merge commit `bec39c2`), and Week 1 via PR #2, squash-merged as commit `6d415dc469127919ae8e7ca30ff736df6d68cb0f` from head `f631a92`. Branch `week1/foundation-core` is kept. Earlier "nothing is merged" statements are stale.
+- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Card 1.1 (`44b5d30`), Card 1.2 (`932e191`) and Card 1.3 passed independent review, Card 1.3 after five rejections. Cards 2.1 to 4.3 are not recorded as done.
+- `b582798` (first design), `b4617c8` (rejected redesign) and `16240b2` (the last rejected state) are pushed backups of rejected code; none of them is a state to merge on its own.
 - `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, then 2 (BLOCKED), reset to 0 by the Overlord for this pass, now 1 (kept at 1 for the final fix round; a second rejection blocks the card). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
 - `scripts/check.sh`: exists since Card 1.1. `CLAUDE.md` section 12 still says it does not.
 - Docs review: Round 3 was **REJECTED** for two files. Round 4 was accepted after a one-line fix (see below).
@@ -23,7 +26,7 @@ These are decisions, not proposals.
 - **OP4:** `gatekeeper_approver` gets `SELECT`, `INSERT`, `UPDATE` on `tenant_audit_heads` (for `FOR UPDATE` chain locking) and `INSERT` only on `audit_events` (no `UPDATE`, `DELETE`, or `TRUNCATE`).
 - **DB1:** analytics is shared across tenants for the MVP.
 - **Card 1.3:** unblock it by narrowing the allowed SQL rather than patching the known holes. `reject_count` is reset to 0 for this attempt.
-- **Push cap:** 9 on `origin` `week1/foundation-core`, raised from 8 (and before that from 6). 8 are used; the 8th is the accepted Card 1.3 commit, the 7th is the backup `16240b2`, the 6th the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
+- **Push cap (Week 1; the Week 2 cap is under [Week 2 run](#week-2-run)):** 9 on `origin` `week1/foundation-core`, raised from 8 (and before that from 6). 8 are used; the 8th is the accepted Card 1.3 commit, the 7th is the backup `16240b2`, the 6th the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
 - **Card 1.3 acceptance rule** (`reject_count` reset to 0 for this pass):
   - `sqlGuard.ts` must block scope escapes outside the four analytics tables, huge-number and timeout calculation blowups, and known structural denial-of-service shapes, both new proofs of concept included.
   - Arbitrary PostgreSQL planner memory inside a memory-capped analytics database container or process is accepted as a contained infrastructure boundary, provided a runaway query fails cleanly without corrupting data or affecting `gatekeeper_app`.
@@ -40,13 +43,58 @@ The Overlord told the run to apply minimal conservative MVP defaults.
 - **DB3:** an `AFTER INSERT` trigger on `tenants` creates the `tenant_audit_heads` row.
 - **DB4:** approval statuses are `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`. A stale `target_version` refusal rolls back and leaves the approval `PENDING`. There is no later marking in the MVP.
 
+## Week 2 run
+
+Branch `week2/policy-hitl-http`, off `main`. At most 6 pushes. No tags, no merge, no deploy. Stop before Card 3.1. No runner in this run.
+
+### Task mapping
+
+The Overlord's mapping differs from [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Card gates there are unchanged.
+
+| Task | Card | Content |
+| --- | --- | --- |
+| 1 | 2.1 | Identity, rate limits, audit chain, injection telemetry, manifest, `gatekeeper://audit/recent` |
+| 2 | 2.2 | `task_enqueue`, `task_get_status` (BACKLOG has these in 3.1), `task_request_action`, token CLIs, `npm run approve` |
+| 3 | 2.3 | HTTP transport on `node:http`. The `evals/` and flood-eval files of BACKLOG 2.3 are outside this run's write scope and stay open |
+
+### Overlord decisions for this run
+
+- `db/roles.sql` may be edited, only to let `gatekeeper_token_admin` insert audit rows and lock and update the audit chain head, so that `token:create` and `token:revoke` are audited.
+- `EXPORT_CSV_DRYRUN` is built from the columns and rows carried in the request payload (covered by the payload hash). No new database access.
+
+### Adopted readings
+
+Conservative defaults adopted for this run. These are readings, not Overlord decisions.
+
+- **DB5:** fixed one-minute windows.
+- **SD2:** stdio is not rate limited by the per-token bucket (there is no token row).
+- **SD3:** authenticated denials are audited. Refused approvals roll back and leave no audit row.
+- **OQ21:** `row_hash` covers every stored audit column plus `prev_hash`.
+- **OQ20:** `approved_by` comes from an operator environment variable.
+- **OQ13:** `task_request_action` accepts non-terminal tasks in `PENDING` or `RUNNING`.
+- **OQ16:** the stdout ban covers server code. Operator CLIs may print a new token.
+
+### Carry-forward notes
+
+In BACKLOG, Cards 2.1 and 2.3 have no carry-forward notes. Those of Card 2.2 are minor items 34 to 38; item 37 is also relevant to Card 3.1. Items 34 to 40, quoted from [Minor items](#minor-items-not-blocking):
+
+| Enforced by | Item |
+| --- | --- |
+| Task 2 | "34. The argv-secret case leaves the code TBD and names no option; set both so it cannot pass on a parse error. `APPROVAL_SECRET_INVALID` may fit." |
+| Task 2 | "35. "Exactly ten codes" (REQ-APPR-011) should be limited to `APPROVAL_` codes, given the TBD not-confirmed and argv refusals." |
+| Task 2 | "36. The positive control for `approve_without_confirmation_applies_nothing` should pipe the same answer as case (c)." |
+| Task 2 | "37. Overlap case (i) needs the roles' `lock_timeout` (TBD) not to expire before the test commits." |
+| Task 2 | "38. The hash-only second case does not state which removal turns it red." |
+| Card 3.1 | "39. The step commit should state that the locked task read comes first, before any insert that references the task." |
+| Card 3.2 | "40. The refused-step audit row partly touches SD3, which is not a Card 3.2 blocker." |
+
 ## Docs not yet matching these decisions
 
 These are outside this run's write scope.
 
 - `docs/architecture.md`, `docs/decisions.md`, `docs/plan.md`, and `docs/requirements.md` still show OP3, OP4, and DB1 to DB4 as open or proposed. `docs/feature-map.md` does too, in its register.
 - This run names the migrations `0001_analytics_init.sql` and `0002_app_init.sql`. `tasks/BACKLOG.md` and `docs/architecture.md` say `0001_analytics` and `0002_app`.
-- Existing text in `tasks/BACKLOG.md` is also stale where this run's decisions apply: the "No card has started" line, the OP3, OP4 and DB1 to DB4 entries in the "Blocked by" lines of Cards 2.1 and 2.2, and the "proposal" wording for DB2 and the OP3 grant in Card 1.2. The run instructions name the `_init` migration files.
+- Existing text in `tasks/BACKLOG.md` is also stale where this run's decisions apply: the OP3, OP4 and DB1 to DB4 entries in the "Blocked by" lines of Cards 2.1 and 2.2, and the "proposal" wording for DB2 and the OP3 grant in Card 1.2. The run instructions name the `_init` migration files.
 
 Stale in `docs/decisions.md` (edits deferred by the Overlord):
 
@@ -184,7 +232,8 @@ Second strike for the docs task. Ten blocking findings. Verdicts per file:
 
 ## Needed from the Overlord
 
-- Approval of the proposed card split, which puts the approval core in Week 2 (Card 2.2).
+- Optional cleanup: the description of PR #2 on GitHub carries an auto-added "Generated by" footer.
+- Confirmation or correction of the [adopted readings](#adopted-readings) for the Week 2 run. The table below still lists those points. (The Week 2 task mapping puts the approval core in Week 2, so the card-split approval is no longer listed.)
 - Confirmation or correction of statements the documents mark "reading" or "proposal".
 - Decisions on the blockers below. Register: [`docs/plan.md`](plan.md#open-questions).
 
