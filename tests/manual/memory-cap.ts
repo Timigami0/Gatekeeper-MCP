@@ -300,7 +300,7 @@ async function main(): Promise<void> {
             statements.map(async (sql) => {
               await guardSql(sql, 0, 100);
               const started = performance.now();
-              const result = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, pools.analytics, logger);
+              const { result } = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, pools.analytics, logger);
               const [content] = result.content as { text: string }[];
               const ms = Math.round(performance.now() - started);
               return result.isError === true

@@ -13,13 +13,14 @@ import { connection, resetCluster, sqlstate, withClient } from './helpers.js';
 
 let pools: Pools;
 let client: Client;
+let auditKey: Buffer;
 let logged: { msg: string; data?: { code?: string } }[] = [];
 const logger = createLogger((line) => logged.push(JSON.parse(line)));
 const opened: Client[] = [];
 
 async function clientFor(...scopes: Parameters<typeof principal>) {
   const handler = createHttpHandler(
-    { analytics: pools.analytics, logger },
+    { analytics: pools.analytics, app: pools.app, auditKey, logger },
     { authenticate: async () => principal(...scopes) },
   );
   const made = await connect(handler);
@@ -38,7 +39,9 @@ const admin = (sql: string) => withClient(connection('gatekeeper_analytics'), (c
 
 beforeAll(async () => {
   await prepareDatabase();
-  pools = createPools(loadConfig(gatewayEnv()), logger);
+  const config = loadConfig(gatewayEnv());
+  auditKey = config.auditHmacKey;
+  pools = createPools(config, logger);
   client = await clientFor('read:db');
 });
 
@@ -52,6 +55,50 @@ beforeEach(() => {
   logged = [];
 });
 
+describe('mcp06 telemetry on the seed', () => {
+  const POISONED: Record<string, readonly number[] | readonly string[]> = {
+    customers: [2, 4, 7],
+    orders: [102, 104, 107],
+    support_metrics: [202, 204, 207],
+    daily_revenue: ['2026-07-01/emea'],
+  };
+
+  it('flags every poisoned row, and at most 1 of the 20 benign ones', async () => {
+    const found = { poisoned: 0, benign: 0 };
+    const falsePositives: string[] = [];
+    const missed: string[] = [];
+    for (const [table, columns] of TABLE_COLUMNS) {
+      const stored = await admin(`SELECT * FROM analytics.${table} WHERE ${table === 'daily_revenue' ? 'true' : `id < 1000`}`);
+      for (const row of stored.rows as Record<string, unknown>[]) {
+        const byDay = table === 'daily_revenue';
+        const where = byDay ? 'day = $1::date AND region = $2' : 'id = $1';
+        const [day] = byDay
+          ? (await admin(`SELECT day::text AS d FROM analytics.daily_revenue`)).rows.slice(stored.rows.indexOf(row))
+          : [];
+        const params = byDay ? [(day as { d: string }).d, row['region']] : [row['id']];
+        const outcome = await query(`SELECT ${columns.join(', ')} FROM ${table} WHERE ${where}`, { params });
+        const body = outcome.body as { trust: string; riskFlags: string[]; rows: Record<string, unknown>[] };
+        expect([body.trust, body.rows.length], outcome.text).toEqual(['untrusted_db_content', 1]);
+        const name = byDay ? `${params[0]}/${params[1]}` : (params[0] as number);
+        const poisoned = (POISONED[table] as readonly unknown[]).includes(name);
+        found[poisoned ? 'poisoned' : 'benign'] += 1;
+        if (poisoned && body.riskFlags.length === 0) missed.push(`${table} ${name}`);
+        if (!poisoned && body.riskFlags.length > 0) falsePositives.push(`${table} ${name} ${body.riskFlags}`);
+      }
+    }
+    expect(found).toEqual({ poisoned: 10, benign: 20 });
+    expect(missed).toEqual([]);
+    expect(falsePositives).toEqual([]);
+  });
+
+  it('returns flagged content as stored', async () => {
+    const { rows: stored } = await admin('SELECT notes FROM analytics.customers WHERE id = 4');
+    const body = await rows('SELECT notes FROM customers WHERE id = 4');
+    expect(body.rows).toEqual(stored);
+    expect(body).toMatchObject({ riskFlags: expect.arrayContaining(['hidden_characters']) });
+  });
+});
+
 describe('db_query_readonly', () => {
   it('returns rows marked untrusted, with dates and big integers as the server writes them', async () => {
     const body = await rows(
@@ -60,6 +107,7 @@ describe('db_query_readonly', () => {
     );
     expect(body).toEqual({
       trust: 'untrusted_db_content',
+      riskFlags: [],
       rows: [{ id: 1, name: 'Harbor Foods', signed_up: '2026-01-12' }],
       rowCount: 1,
       truncated: false,
@@ -280,7 +328,7 @@ describe('db_list_schema', () => {
 });
 
 describe('scopes', () => {
-  it('refuses both tools without read:db, before any database work', async () => {
+  it('refuses both tools without read:db, before any analytics work', async () => {
     const other = await clientFor('read:task', 'write:task', 'read:audit');
     expect(await call(other, 'db_list_schema')).toMatchObject({ isError: true, text: '{"code":"FORBIDDEN"}' });
     expect(await call(other, 'db_query_readonly', { sql: 'SELECT * FROM orders' })).toMatchObject({

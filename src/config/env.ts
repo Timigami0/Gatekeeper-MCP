@@ -165,5 +165,5 @@ export function loadStdioPrincipal(env: Env): Principal {
   if (tenantId === undefined || actorId === undefined || scopes === undefined) {
     throw new ConfigError(problems);
   }
-  return Object.freeze({ tenantId, actorId, scopes });
+  return Object.freeze({ tenantId, actorId, tokenId: null, scopes });
 }

@@ -7,6 +7,7 @@ import { TENANT } from './gateway.js';
 export const principal = (...scopes: Scope[]): Principal => ({
   tenantId: TENANT,
   actorId: 'tester',
+  tokenId: null,
   scopes: new Set(scopes),
 });
 

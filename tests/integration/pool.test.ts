@@ -116,7 +116,7 @@ describe('analytics pool', () => {
         }
         // Through the tool the caller learns only that it failed; the log has the code.
         logged = [];
-        const result = await dbQueryReadonly({ sql: 'SELECT 1', params: [], maxRows: 1 }, pools.analytics, logger);
+        const { result } = await dbQueryReadonly({ sql: 'SELECT 1', params: [], maxRows: 1 }, pools.analytics, logger);
         expect(result).toMatchObject({ isError: true, content: [{ text: '{"code":"QUERY_FAILED"}' }] });
         expect(logged).toEqual([expect.objectContaining({ data: { code: 'POOL_LIMIT' } })]);
       } finally {

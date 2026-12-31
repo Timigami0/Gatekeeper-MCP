@@ -86,7 +86,7 @@ async function withPools<T>(server: Server, work: (pools: Pools) => Promise<T>):
 async function query(pools: Pools, sql: string, params: string[] = []) {
   logged = [];
   const started = performance.now();
-  const result = await dbQueryReadonly({ sql, params, maxRows: 100 }, pools.analytics, logger);
+  const { result } = await dbQueryReadonly({ sql, params, maxRows: 100 }, pools.analytics, logger);
   const [content] = result.content as { text: string }[];
   return { isError: result.isError === true, text: content!.text, ms: performance.now() - started };
 }
@@ -106,7 +106,7 @@ async function refusedAtRuntime(pools: Pools): Promise<void> {
   expect(logged).toEqual([expect.objectContaining({ data: { code: ANALYTICS_COLLATION_UNSAFE } })]);
 
   logged = [];
-  expect((await dbListSchema(pools.analytics, logger)).isError).toBe(true);
+  expect((await dbListSchema(pools.analytics, logger)).result.isError).toBe(true);
   expect(logged).toEqual([expect.objectContaining({ data: { code: ANALYTICS_COLLATION_UNSAFE } })]);
 }
 

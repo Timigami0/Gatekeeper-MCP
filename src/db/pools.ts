@@ -55,6 +55,7 @@ export const ANALYTICS_POOL_MAX = 2;
  */
 export const ANALYTICS_WAIT_TIMEOUT_MS = 5000;
 export const ANALYTICS_IDLE_TIMEOUT_MS = 10_000;
+export const APP_TIMEOUT_MS = 5000;
 
 // What pg-pool says when a queued request runs out of time. It sets no code.
 const QUEUE_TIMEOUT_MESSAGE = 'timeout exceeded when trying to connect';
@@ -191,7 +192,12 @@ export function createPools(config: Config, logger: Logger): Pools {
     idleTimeoutMillis: ANALYTICS_IDLE_TIMEOUT_MS,
   });
   const analytics = analyticsDb(analyticsPool, logger);
-  const app = createPool(config.appDatabaseUrl, config, logger);
+  // A lock or statement that hangs ends as an error, so the caller fails closed.
+  const app = createPool(config.appDatabaseUrl, config, logger, {
+    statement_timeout: APP_TIMEOUT_MS,
+    lock_timeout: APP_TIMEOUT_MS,
+    idle_in_transaction_session_timeout: APP_TIMEOUT_MS,
+  });
   return {
     analytics,
     app,
