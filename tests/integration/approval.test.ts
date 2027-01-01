@@ -11,7 +11,7 @@ import { canonicalJson, TOOLS } from '../../src/policy/manifest.js';
 import { TENANT } from './gateway.js';
 import { connection, ROOT, sqlstate, withClient } from './helpers.js';
 import { codeOf, runCommand, runSource, SECRET, startOperator, type CliResult } from './operator.js';
-import { admin, newTenant } from './security.js';
+import { admin, newTenant, forceTaskIdentity } from './security.js';
 import {
   failingAudit,
   proposal,
@@ -258,7 +258,7 @@ describe('approval refusals change nothing', () => {
 
   it('APPROVAL_REQUESTER_INVALID for a task with no requester token (stdio)', async () => {
     const made = await propose();
-    await admin('UPDATE tasks SET requested_by_token_id = NULL WHERE id = $1', [made.taskId]);
+    await forceTaskIdentity('UPDATE tasks SET requested_by_token_id = NULL WHERE id = $1', [made.taskId]);
     expect(await approveCode(made)).toBe('APPROVAL_REQUESTER_INVALID');
     await expectUntouched(made);
   });
@@ -310,10 +310,10 @@ describe('approval refusals change nothing', () => {
     const renamed = await propose();
     const result = await approveHere(renamed, {
       confirm: async () => (
-        await admin("UPDATE tasks SET requested_by_actor_id = 'someone-else' WHERE id = $1", [renamed.taskId]), true
+        await forceTaskIdentity("UPDATE tasks SET requested_by_actor_id = 'someone-else' WHERE id = $1", [renamed.taskId]), true
       ),
     });
-    expect(result.code).toBe('APPROVAL_PAYLOAD_HASH_MISMATCH');
+    expect(result.code).toBe('APPROVAL_REQUESTER_INVALID');
     await expectUntouched(renamed);
 
     const forged = await propose({ export: [[1, 'a']] });

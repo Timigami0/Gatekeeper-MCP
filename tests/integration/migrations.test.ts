@@ -82,7 +82,7 @@ async function expectApplied(): Promise<void> {
   expect(await tables('gatekeeper_app', 'public')).toEqual(APP_TABLES);
   expect(await tables('gatekeeper_analytics', 'analytics')).toEqual(ANALYTICS_TABLES);
   expect(await versions('gatekeeper_analytics')).toEqual(['0001_analytics_init']);
-  expect(await versions('gatekeeper_app')).toEqual(['0002_app_init']);
+  expect(await versions('gatekeeper_app')).toEqual(['0002_app_init', '0003_task_identity_immutable']);
 }
 
 describe('scripts/migrate.sh', () => {
@@ -113,6 +113,7 @@ describe('scripts/migrate.sh', () => {
     expect(reapplied.status, reapplied.stderr).toBe(0);
     expect(reapplied.stdout).toContain('up 0001_analytics_init');
     expect(reapplied.stdout).toContain('up 0002_app_init');
+    expect(reapplied.stdout).toContain('up 0003_task_identity_immutable');
     await expectApplied();
     expect(await snapshot()).toEqual(applied);
 

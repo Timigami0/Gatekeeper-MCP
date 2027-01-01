@@ -3,10 +3,12 @@
  * and the ban on it covers all of src/.
  */
 import { realpathSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import type { OperatorConfig } from '../config/approverEnv.js';
-import { ConfigError } from '../config/env.js';
+import { ConfigError, type Env } from '../config/env.js';
 
 /** A refusal with a fixed code. The message never holds input or database text. */
 export class Refusal extends Error {
@@ -31,6 +33,35 @@ export const sayTo =
   (line) => {
     stream.write(`${printable(line)}\n`);
   };
+
+/** One line from stdin, or '' at end of input. `hidden` suppresses the terminal echo. */
+export function readLine(stdin: NodeJS.ReadableStream, hidden: boolean): Promise<string> {
+  const sink = new Writable({ write: (_chunk, _encoding, done) => done() });
+  const lines = createInterface(hidden ? { input: stdin, output: sink, terminal: true } : { input: stdin, terminal: false });
+  return new Promise((resolve) => {
+    lines.once('line', (line) => {
+      resolve(line);
+      lines.close();
+    });
+    lines.once('close', () => resolve(''));
+  });
+}
+
+export interface SecretInput {
+  readonly env: Env;
+  readonly stdin: NodeJS.ReadableStream;
+  readonly isTTY: boolean;
+  readonly say: Say;
+}
+
+/** From the environment, or a hidden prompt on a terminal. Never from the arguments. */
+export async function secretFrom({ env, stdin, isTTY, say }: SecretInput, name: string): Promise<string> {
+  const value = env[name];
+  if (value !== undefined && value !== '') return value;
+  if (!isTTY) return '';
+  say(`${name}:`);
+  return readLine(stdin, true);
+}
 
 export async function withDatabase<T>(config: OperatorConfig, work: (client: pg.Client) => Promise<T>): Promise<T> {
   const client = new pg.Client({

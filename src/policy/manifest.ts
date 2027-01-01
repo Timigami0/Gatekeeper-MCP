@@ -29,7 +29,7 @@ export const TOOLS = {
   },
   task_enqueue: {
     description:
-      'Record a task of typed steps under an idempotency key. Nothing runs yet. ' +
+      'Record a task of typed steps under an idempotency key. A separate bounded runner executes them. ' +
       'QUERY_ANALYTICS steps and export proposals also need read:db.',
     inputSchema: taskEnqueueInput,
   },

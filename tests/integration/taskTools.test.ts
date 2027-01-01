@@ -18,7 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeInbox } from '../../src/tools/inbox.js';
 import { TENANT } from './gateway.js';
 import { connection, ROOT, sqlstate, withClient } from './helpers.js';
-import { admin, newTenant } from './security.js';
+import { admin, forceTaskIdentity, newTenant } from './security.js';
 import {
   exportAction,
   failingAudit,
@@ -278,7 +278,7 @@ describe('task_request_action', () => {
     // The requester itself, without write:task: only the scope can refuse it.
     const narrowed = await gateway.agent(['read:db', 'read:task']);
     const theirs = await newTask(owner);
-    await admin('UPDATE tasks SET requested_by_token_id = $2 WHERE id = $1', [theirs, narrowed.bearer.id]);
+    await forceTaskIdentity('UPDATE tasks SET requested_by_token_id = $2 WHERE id = $1', [theirs, narrowed.bearer.id]);
     expect((await narrowed.tool('task_request_action', statusAction(theirs, ticketId))).text).toBe('{"code":"FORBIDDEN"}');
     expect(await count('approvals')).toBe(before);
     expect(readdirSync(gateway.inboxDir)).toHaveLength(files);

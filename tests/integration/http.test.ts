@@ -352,7 +352,8 @@ describe('before authentication', () => {
     const short = withHeaders(request, { 'content-length': '10' });
     expect((await raw(server.port, short)).status).toBe(400);
     expect(counted.seen.lookups).toBe(1);
-    expect(await rowsOf(id)).toEqual([]);
+    // Nothing over the cap was audited; the truncated body is an authenticated malformed call.
+    expect(await rowsOf(id)).toEqual([{ tool_name: 'tools/call', outcome: 'MALFORMED_CALL' }]);
     await server.close();
     expect(summaries()[0]).toMatchObject({ body_too_large: 3 });
   });
@@ -445,13 +446,153 @@ describe('after authentication', () => {
     expect((await rowsOf(id)).map((row) => row.outcome)).toEqual(Array(4).fill('INVALID_ARGUMENTS'));
   });
 
-  it('leaves a caller without a token row as before: refused arguments are not audited', async () => {
+  it('audits refused arguments of a caller without a token row, which has no bucket', async () => {
     const who = { tenantId: TENANT, actorId: 'seam', tokenId: null, scopes: new Set(['read:db'] as const) };
     const { port } = await start({ authenticate: async () => who });
     const before = await counts();
     const answer = await raw(port, toolCall(undefined, 'db_list_schema', { extra: true }));
     expect(answer.text).toContain('Input validation error');
-    expect(await counts()).toEqual(before);
+    expect(await counts()).toEqual({ ...before, audit: before.audit + 1 });
+  });
+
+  const badCalls = (token: string): [string, RawOptions, string][] => [
+    ['unknown tool', toolCall(token, 'zz_attacker_tool'), 'tools/call'],
+    ['unknown resource', mcp(token, 'resources/read', { uri: 'gatekeeper://zz_attacker' }), 'resources/read'],
+    ['string arguments', toolCall(token, 'db_list_schema', 'zz_attacker'), 'tools/call'],
+    ['array arguments', toolCall(token, 'db_list_schema', ['zz_attacker']), 'tools/call'],
+    ['numeric arguments', toolCall(token, 'db_list_schema', 5), 'tools/call'],
+    ['no tool name', mcp(token, 'tools/call', { arguments: {} }), 'tools/call'],
+    ['unknown method', mcp(token, 'zz_attacker/method'), 'unknown_method'],
+    ['unserved method', mcp(token, 'prompts/list'), 'unknown_method'],
+  ];
+
+  it('authenticated malformed calls cost one token each and are audited, without the caller strings', async () => {
+    const { port } = await start();
+    const { token, id } = await newToken(TENANT);
+    let expected = 30;
+    for (const [label, request, kind] of badCalls(token)) {
+      const answer = await raw(port, request);
+      expect(answer.text, label).toContain('error');
+      expect(await left(id), label).toBe((expected -= 1));
+      expect((await rowsOf(id)).at(-1), label).toEqual({ tool_name: kind, outcome: 'MALFORMED_CALL' });
+    }
+    expect(await rowsOf(id)).toHaveLength(30 - expected);
+    const stored = await admin<{ row: string }>('SELECT a::text AS row FROM audit_events a WHERE token_id = $1', [id]);
+    expect(`${stored.rows.map((r) => r.row).join()}${logs.join()}`).not.toContain('zz_attacker');
+  });
+
+  /** A POST whose body is sent as written, under the headers of a method. */
+  const post = (token: string, body: string, method?: string, headers: OutgoingHttpHeaders = {}): RawOptions => ({
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${token}`,
+      ...(method === undefined ? {} : { 'MCP-Protocol-Version': VERSION, 'Mcp-Method': method }),
+      ...headers,
+    },
+    body,
+  });
+  const message = (fields: Record<string, unknown>) => JSON.stringify({ jsonrpc: '2.0', ...fields });
+  const meta = { _meta: envelope };
+  const attack = { name: 'db_list_schema', arguments: { zz_attacker: 1 } };
+
+  /** Authenticated requests that no handler takes: label, request, status, audited kind. */
+  const untaken = (token: string): [string, RawOptions, number, string][] => {
+    const named = { 'Mcp-Name': 'db_list_schema' };
+    const bearer = { authorization: `Bearer ${token}` };
+    return [
+      ['notifications method with an id', post(token, message({ id: 1, method: 'notifications/zz_attacker', params: meta }), 'notifications/zz_attacker'), 404, 'unknown_method'],
+      ['unparseable body', post(token, '{', 'tools/call'), 400, 'tools/call'],
+      ['empty body', post(token, '', 'tools/call'), 400, 'tools/call'],
+      ['batch', post(token, `[${message({ id: 1, method: 'tools/list' })}]`), 400, 'unknown_method'],
+      ['batch of notifications', post(token, `[${message({ method: 'notifications/zz_attacker' })}]`), 400, 'unknown_method'],
+      ['jsonrpc 1.0', post(token, JSON.stringify({ jsonrpc: '1.0', id: 1, method: 'tools/list', params: meta }), 'tools/list'), 400, 'unknown_method'],
+      ['object id', post(token, message({ id: {}, method: 'tools/list', params: meta }), 'tools/list'), 400, 'unknown_method'],
+      ['null id on a notification', post(token, message({ id: null, method: 'notifications/zz_attacker', params: meta }), 'notifications/zz_attacker'), 400, 'unknown_method'],
+      ['string params', post(token, message({ id: 1, method: 'tools/call', params: 'zz_attacker' }), 'tools/call'), 400, 'tools/call'],
+      ['string params without an id', post(token, message({ method: 'notifications/x', params: 'zz_attacker' }), 'notifications/x'), 400, 'unknown_method'],
+      ['missing method', post(token, message({ id: 1, params: meta }), 'tools/call'), 400, 'tools/call'],
+      ['no _meta', post(token, message({ id: 1, method: 'tools/call', params: attack }), 'tools/call', named), 400, 'tools/call'],
+      ['_meta without capabilities', post(token, message({ id: 1, method: 'tools/call', params: { ...attack, _meta: { 'io.modelcontextprotocol/protocolVersion': VERSION } } }), 'tools/call', named), 400, 'tools/call'],
+      ['listing without _meta', post(token, message({ id: 1, method: 'tools/list' }), 'tools/list'), 400, 'unknown_method'],
+      ['listing with a bad cursor', mcp(token, 'tools/list', { cursor: 5 }), 200, 'unknown_method'],
+      ['posted response', post(token, message({ id: 1, result: {} })), 400, 'unknown_method'],
+      ['legacy initialize', post(token, message({ id: 1, method: 'initialize', params: {} })), 400, 'unknown_method'],
+      ['unsupported protocol version', post(token, message({ id: 1, method: 'tools/list', params: { _meta: { ...envelope, 'io.modelcontextprotocol/protocolVersion': '2030-01-01' } } }), 'tools/list', { 'MCP-Protocol-Version': '2030-01-01' }), 400, 'unknown_method'],
+      ['text content type', post(token, 'zz_attacker', undefined, { 'content-type': 'text/plain' }), 415, 'unknown_method'],
+      ['GET', { method: 'GET', headers: bearer }, 405, 'unknown_method'],
+      ['DELETE', { method: 'DELETE', headers: bearer }, 405, 'unknown_method'],
+      ['subscriptions/listen', mcp(token, 'subscriptions/listen', { notifications: {} }), 404, 'unknown_method'],
+      ['events/stream', mcp(token, 'events/stream'), 404, 'unknown_method'],
+    ];
+  };
+
+  /** Authenticated requests that are neither charged nor audited. */
+  const exempt = (token: string): [string, RawOptions, number][] => [
+    // A notification: a method and no id.
+    ['notification', post(token, message({ method: 'notifications/cancelled', params: { requestId: 1, ...meta } }), 'notifications/cancelled'), 202],
+    // REQ-AUD-001: header/body parity and the body cap come before any audit write.
+    ['method header mismatch', post(token, message({ id: 1, method: 'tools/call', params: { ...attack, ...meta } }), 'tools/list'), 400],
+    ['missing headers', post(token, message({ id: 1, method: 'tools/call', params: { ...attack, ...meta } })), 400],
+    ['notification header mismatch', post(token, message({ method: 'notifications/cancelled', params: meta }), 'tools/list'), 400],
+    ['oversized body', post(token, 'x'.repeat(32 * 1024 + 1), 'tools/call'), 413],
+  ];
+
+  it('charges and audits once every authenticated request no handler takes', async () => {
+    const { port } = await start();
+    const { token, id } = await newToken(TENANT);
+    let expected = 30;
+    for (const [label, request, status, kind] of untaken(token)) {
+      // Each case starts from the full bucket less one, so that 30 is never exceeded.
+      expect((await raw(port, request)).status, label).toBe(status);
+      expect(await left(id), label).toBe((expected -= 1));
+      expect((await rowsOf(id)).at(-1)?.tool_name, label).toBe(kind);
+      expect(await rowsOf(id), label).toHaveLength(30 - expected);
+    }
+    for (const [label, request, status] of exempt(token)) {
+      expect((await raw(port, request)).status, label).toBe(status);
+      expect(await left(id), label).toBe(expected);
+      expect(await rowsOf(id), label).toHaveLength(30 - expected);
+    }
+    const stored = await admin<{ row: string }>('SELECT a::text AS row FROM audit_events a WHERE token_id = $1', [id]);
+    expect(`${stored.rows.map((r) => r.row).join()}${logs.join()}`).not.toContain('zz_attacker');
+  });
+
+  it('answers each of them 429 once the bucket is empty, and still exempts the rest', async () => {
+    const { port } = await start();
+    const { token, id } = await newToken(TENANT);
+    for (let n = 0; n < 30; n += 1) await raw(port, toolCall(token, 'zz_attacker_tool'));
+    for (const [label, request] of untaken(token)) {
+      const answer = await raw(port, request);
+      expect([answer.status, answer.text], label).toEqual([429, '{"code":"RATE_LIMITED"}']);
+    }
+    expect((await rowsOf(id)).filter((row) => row.outcome === 'RATE_LIMITED')).toHaveLength(untaken(token).length);
+    for (const [label, request, status] of exempt(token)) {
+      expect((await raw(port, request)).status, label).toBe(status);
+    }
+    expect(await rowsOf(id)).toHaveLength(30 + untaken(token).length);
+  });
+
+  it('charges no listing or discovery, and a well-formed call exactly once', async () => {
+    const { port } = await start();
+    const { token, id } = await newToken(TENANT);
+    for (const method of ['server/discover', 'tools/list', 'resources/list', 'resources/templates/list']) {
+      expect((await raw(port, mcp(token, method))).status, method).toBe(200);
+    }
+    expect(await left(id)).toBeUndefined();
+    await raw(port, toolCall(token, 'db_list_schema'));
+    await raw(port, mcp(token, 'resources/read', { uri: 'gatekeeper://manifest' }));
+    expect(await left(id)).toBe(28);
+    expect((await rowsOf(id)).map((row) => row.outcome)).toEqual(['OK', 'OK']);
+  });
+
+  it('answers 429 to a malformed call once the bucket is empty', async () => {
+    const { port } = await start();
+    const { token, id } = await newToken(TENANT);
+    for (let n = 0; n < 30; n += 1) await raw(port, toolCall(token, 'zz_attacker_tool'));
+    const answer = await raw(port, toolCall(token, 'zz_attacker_tool'));
+    expect([answer.status, answer.text]).toEqual([429, '{"code":"RATE_LIMITED"}']);
+    expect((await rowsOf(id)).at(-1)).toEqual({ tool_name: 'tools/call', outcome: 'RATE_LIMITED' });
   });
 
   it('answers 429 once the token has spent its 30 calls, and audits it', async () => {
