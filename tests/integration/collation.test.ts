@@ -275,7 +275,9 @@ describe.skipIf(!canBuildLocale)('libc en_US.UTF-8', () => {
     if (built.status !== 0) throw new Error(`localedef failed: ${built.stderr}`);
     cluster = startCluster({
       dir: '/tmp/gatekeeper-pg16-locale',
-      port: 55434,
+      // Below the ephemeral range (32768 and up on Linux): by now this run has opened many
+      // loopback connections, and one that used this port as its own blocks the bind.
+      port: 25434,
       binDir: process.env['GATEKEEPER_PG_BIN'] ?? '/usr/lib/postgresql/16/bin',
       env: { LOCPATH: locales },
     });

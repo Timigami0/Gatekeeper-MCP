@@ -14,13 +14,18 @@ interface Fixture {
   fail?: 'ci' | 'audit';
   source?: Record<string, string>;
   failVitestProject?: string;
+  /** Written after `git add`, so not tracked. */
+  untracked?: Record<string, string>;
+  /** False leaves the project outside any git repository. */
+  git?: boolean;
 }
 
 /**
  * Runs the real check.sh in a throwaway project. npm and the three tools are
  * fakes, so nothing is installed and this test cannot recurse into Vitest.
  */
-function runCheck({ lockDependencies, fail, source = {}, failVitestProject = 'none' }: Fixture = {}) {
+function runCheck(fixture: Fixture = {}) {
+  const { lockDependencies, fail, source = {}, failVitestProject = 'none', untracked = {}, git = true } = fixture;
   const dir = mkdtempSync(join(tmpdir(), 'gk-check-'));
   dirs.push(dir);
   const put = (path: string, content: string, mode = 0o644) => {
@@ -51,6 +56,13 @@ echo "$*" >> "${dir}/npm.log"
 `,
     0o755,
   );
+  // The secret scan reads what git tracks.
+  if (git) {
+    for (const args of [['init', '--quiet'], ['add', '--force', '--all']]) {
+      expect(spawnSync('git', args, { cwd: dir }).status).toBe(0);
+    }
+  }
+  for (const [path, content] of Object.entries(untracked)) put(path, content);
   const result = spawnSync('bash', [join(dir, 'scripts/check.sh')], {
     encoding: 'utf8',
     env: { ...process.env, PATH: `${join(dir, 'fake-bin')}${delimiter}${process.env['PATH'] ?? ''}` },
@@ -98,6 +110,7 @@ describe('scripts/check.sh', () => {
     expect(result.tools).toEqual([
       'tsc --noEmit',
       'eslint . --max-warnings 0',
+      'vitest run --project unit tests/unit/manifest.test.ts',
       'vitest run --project unit',
       'vitest run --project integration',
     ]);
@@ -109,6 +122,53 @@ describe('scripts/check.sh', () => {
     expect(result.tools.at(-1)).toBe('vitest run --project integration');
     expect(result.stdout).not.toContain('all checks passed');
     expect(result.calls).not.toContain('audit --audit-level=high --include=dev');
+  });
+
+  // Assembled here, so that this file holds nothing the scan would report.
+  const filler = 'A1b2C3d4'.repeat(6);
+  it.each([
+    ['private key', 'a.pem', ['-----BEGIN RSA', 'PRIVATE KEY-----'].join(' ')],
+    ['AWS access key', 'a.txt', `AKIA${'ABCD'.repeat(4)}`],
+    ['GitHub token', 'a.txt', `ghp_${filler}`],
+    // Appended to a file that does not end with a newline.
+    ['GitHub token', 'b.md', `# TitleMCPghp_${filler}`],
+    ['Slack token', 'a.txt', `xoxb-${filler}`],
+    ['Google API key', 'a.txt', `AIza${filler.slice(0, 35)}`],
+    ['npm token', 'a.txt', `npm_${filler.slice(0, 36)}`],
+    ['API secret key', 'a.txt', `sk-proj-${filler}`],
+    ['JSON web token', 'a.txt', ['eyJhbGciOiJ9', 'eyJzdWIiOiJ9', filler].join('.')],
+    ['password in URL', 'a.txt', `postgres://app:${filler}@db:5432/app`],
+    ['quoted credential', 'a.ts', `const password = '${filler}';`],
+    ['assigned credential', 'a.yml', `  POSTGRES_PASSWORD: ${filler}`],
+  ])('secret scan refuses a tracked %s and does not print it', (rule, path, line) => {
+    const result = runCheck({ source: { [path]: `first\n${line}\n` } });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`${path}:2: ${rule}`);
+    expect(result.stdout + result.stderr).not.toContain(filler.slice(0, 16));
+    expect(result.stdout + result.stderr).not.toContain(line);
+    expect(result.tools).toEqual([]);
+  });
+
+  it('secret scan allows a listed value in its own file only', () => {
+    const value = ['Zq7!wrong', 'admin-pw-91xK'].join('-');
+    const line = `migrate({ PGPASSWORD: '${value}' });\n`;
+    expect(runCheck({ source: { 'tests/integration/migrations.test.ts': line } }).status).toBe(0);
+    expect(runCheck({ source: { 'tests/integration/other.test.ts': line } }).status).not.toBe(0);
+  });
+
+  it('secret scan refuses a tracked environment file by name, and allows the example', () => {
+    const refused = runCheck({ source: { 'deploy/.env.local': 'A=1\n' } });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('deploy/.env.local: tracked environment file');
+    expect(runCheck({ source: { '.env.example': 'A=\n' } }).status).toBe(0);
+  });
+
+  it('secret scan reads tracked files only, and fails outside a git repository', () => {
+    expect(runCheck({ untracked: { 'notes.txt': `ghp_${filler}\n` } }).status).toBe(0);
+    const outside = runCheck({ git: false });
+    expect(outside.status).not.toBe(0);
+    expect(outside.stdout).not.toContain('all checks passed');
+    expect(outside.tools).toEqual([]);
   });
 
   it.each([

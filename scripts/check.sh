@@ -27,6 +27,68 @@ node -e '
 '
 npm ci --dry-run --ignore-scripts --no-audit --no-fund >/dev/null
 
+step 'secret scan'
+# Tracked files only, as they are in the working tree. A hit prints the file, line and rule,
+# never the match. Any error, including git not being usable here, fails the step.
+node - <<'JS'
+const { execFileSync } = require('node:child_process');
+const { lstatSync, readFileSync, readlinkSync } = require('node:fs');
+
+// A prefix that is distinctive on its own has no leading \b: a token glued to other text counts.
+const rules = [
+  ['private key', /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g],
+  ['AWS access key', /(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+  ['GitHub token', /(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/g],
+  ['Slack token', /xox[abprs]-[A-Za-z0-9-]{10,}/g],
+  ['Google API key', /AIza[0-9A-Za-z_-]{35}/g],
+  ['npm token', /npm_[A-Za-z0-9]{36}/g],
+  ['API secret key', /\b(?:sk-(?:[a-z]+-)?[A-Za-z0-9_-]{32,}|(?:sk|rk)_live_[A-Za-z0-9]{16,})/g],
+  ['JSON web token', /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g],
+  // The captured group, where there is one, is what an allowlist entry names.
+  ['password in URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@"'`]*:(?!\$\{|<)([^\s/@"'`]+)@/gi],
+  ['quoted credential', /(?:password|passwd|secret|token|api_?key|hmac_?key)["']?\s*[:=]\s*["'`]([^"'`\s$<{]{8,})["'`]/gi],
+  ['assigned credential', /^\s*(?:export\s+|-\s+)?[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY|HMAC_KEY|PRIVATE_KEY)\s*[:=]\s*([^\s"'`$<{#][^\s#]{7,})\s*$/g],
+];
+// Unquoted values are looked for in configuration files; in code they are identifiers.
+const skipped = (rule, file) => rule === 'assigned credential' && /\.[cm]?[jt]s$/.test(file);
+
+// Invented values that tests need, each one exact and tied to its file.
+const allowed = new Map([
+  ['tests/integration/approval.test.ts', ['x', 'b']],
+  ['tests/integration/migrations.test.ts', ['Zq7!wrong-admin-pw-91xK']],
+  ['tests/unit/approverEnv.test.ts', ['short']],
+  // The second is the label 'no password' followed by a URL without one.
+  ['tests/unit/env.test.ts', ['p', 'postgres://gk_user@localhost/db']],
+  ['tests/unit/logger.test.ts', ['p']],
+]);
+
+const files = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean);
+if (files.length === 0) throw new Error('secret scan: git lists no tracked file');
+
+const findings = [];
+for (const file of files) {
+  // An environment file is refused by its name and never read.
+  if (/(^|\/)\.env(\.|$)/.test(file) && !/(^|\/)\.env\.example$/.test(file)) {
+    findings.push(`${file}: tracked environment file`);
+    continue;
+  }
+  const text = lstatSync(file).isSymbolicLink() ? readlinkSync(file) : readFileSync(file, 'utf8');
+  text.split('\n').forEach((line, index) => {
+    for (const [rule, pattern] of rules) {
+      if (skipped(rule, file)) continue;
+      for (const match of line.matchAll(pattern)) {
+        if (allowed.get(file)?.includes(match[1] ?? match[0])) continue;
+        findings.push(`${file}:${index + 1}: ${rule}`);
+      }
+    }
+  });
+}
+if (findings.length > 0) {
+  process.stderr.write(`possible secrets in tracked files:\n${findings.join('\n')}\n`);
+  process.exit(1);
+}
+JS
+
 step 'boundary grep'
 # Line-based backstop for the eslint bans; eslint is the syntax-aware check.
 # Usage: forbid <label> <extended regex> [the one file allowed to match]
@@ -58,6 +120,11 @@ step 'typecheck'
 
 step 'eslint'
 ./node_modules/.bin/eslint . --max-warnings 0
+
+# The tool definitions must match the digest locked in manifest.lock.json (ADR-010). Naming the
+# file makes the step fail if the test is gone.
+step 'manifest drift'
+./node_modules/.bin/vitest run --project unit tests/unit/manifest.test.ts
 
 step 'unit tests'
 ./node_modules/.bin/vitest run --project unit

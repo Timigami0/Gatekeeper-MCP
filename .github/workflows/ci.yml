@@ -1,0 +1,128 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    services:
+      # Only the migration steps use this server. The tests start their own clusters.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: gk_admin
+          # Throwaway, for a server that lives as long as this job.
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}
+          # db/roles.sql refuses an analytics database without byte-order collation.
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gk_admin"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        # Gives `bash -eo pipefail`.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      # Two packages have an install script: esbuild (checks its platform binary) and the
+      # Inspector (does nothing when installed as a dependency, and is told to skip as well).
+      - name: Install from the lockfile
+        env:
+          INSPECTOR_SKIP_CLIENT_INSTALL: '1'
+        run: npm ci --no-audit --no-fund
+
+      - name: Require the PostgreSQL 16 tools the tests use
+        run: |
+          /usr/lib/postgresql/16/bin/postgres --version
+          psql --version
+          # Without these the libc locale tests would be skipped, not failed.
+          localedef --version > /dev/null
+          test -f /usr/share/i18n/locales/en_US
+
+      # The main test cluster listens on a fixed port inside the ephemeral range. Reserving it
+      # keeps an outgoing connection from taking it first.
+      - name: Reserve the test cluster port
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=55432
+
+      - name: Migrate and seed the service database
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: gk_admin
+          PGPASSWORD: ci-${{ github.run_id }}
+        run: |
+          bash scripts/migrate.sh bootstrap
+          bash scripts/migrate.sh up
+          second="$(bash scripts/migrate.sh up)"
+          if [[ -n "$second" ]]; then
+            printf 'the second "up" was not a no-op:\n%s\n' "$second" >&2
+            exit 1
+          fi
+          bash scripts/migrate.sh seed
+
+          expect() { # <database> <expected> <query>
+            local actual
+            actual="$(psql -X -q -At --no-password -v ON_ERROR_STOP=1 -d "$1" -c "$3")"
+            printf '%s: %s\n' "$1" "$actual"
+            [[ "$actual" == "$2" ]] || { printf 'expected %s from: %s\n' "$2" "$3" >&2; return 1; }
+          }
+          expect gatekeeper_analytics '0001_analytics_init' \
+            "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations"
+          expect gatekeeper_app '0002_app_init,0003_task_identity_immutable' \
+            "SELECT string_agg(version, ',' ORDER BY version) FROM public.schema_migrations"
+          expect gatekeeper_app 4 \
+            "SELECT count(*) FROM pg_roles WHERE rolname IN
+               ('gatekeeper_ro','gatekeeper_app_rw','gatekeeper_approver','gatekeeper_token_admin')"
+          expect gatekeeper_analytics 't|t|f|f' \
+            "SELECT count(*) > 0,
+                    has_table_privilege('gatekeeper_ro', 'analytics.customers', 'SELECT'),
+                    has_table_privilege('gatekeeper_ro', 'analytics.customers', 'INSERT'),
+                    has_database_privilege('gatekeeper_ro', 'gatekeeper_app', 'CONNECT')
+               FROM analytics.customers"
+
+      # Lockfile drift, secret scan, boundary grep, tsc, eslint, manifest drift, unit tests,
+      # integration tests with the evals, npm audit.
+      - name: scripts/check.sh
+        run: bash scripts/check.sh
+
+      # check.sh runs these too, but it would not notice if they were gone. A name filter that
+      # matches nothing exits 0, so the number of passed tests is checked.
+      - name: Inspector CLI smoke
+        run: |
+          report="$RUNNER_TEMP/inspector.json"
+          ./node_modules/.bin/vitest run --project integration \
+            tests/integration/transports.test.ts tests/integration/http.test.ts \
+            -t 'Inspector CLI smoke' --reporter=default --reporter=json --outputFile.json="$report"
+          node -e '
+            const { numPassedTests } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            console.log(`Inspector CLI smoke tests passed: ${numPassedTests}`);
+            if (!(numPassedTests >= 3)) process.exit(1);
+          ' "$report"

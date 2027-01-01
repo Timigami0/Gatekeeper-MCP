@@ -1,7 +1,7 @@
 /** A throwaway PostgreSQL 16 cluster on 127.0.0.1. Any failure to start is BLOCKED. */
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chownSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chownSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface ClusterOptions {
@@ -87,7 +87,10 @@ export function startCluster({ dir, port, binDir, env }: ClusterOptions): Cluste
     ], env);
     return { port, adminUser: ADMIN_USER, adminPassword, stop };
   } catch (error) {
+    // Read before stop() removes it: pg_ctl only says "Examine the log output."
+    const logFile = join(dir, 'server.log');
+    const log = existsSync(logFile) ? `\nserver log:\n${readFileSync(logFile, 'utf8').slice(-4000)}` : '';
     stop();
-    throw new Error(`BLOCKED: cannot start PostgreSQL 16: ${(error as Error).message}`, { cause: error });
+    throw new Error(`BLOCKED: cannot start PostgreSQL 16: ${(error as Error).message}${log}`, { cause: error });
   }
 }
