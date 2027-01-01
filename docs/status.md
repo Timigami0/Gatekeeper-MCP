@@ -2,11 +2,11 @@
 
 **Snapshot**
 
-1. Week 1 (Task 0, Cards 1.1 to 1.3) is done and merged into `main` (`6d415dc`).
-2. Week 2 is merged: [PR #3](#week-2-results), merge commit `8bef3171ac5ebddcdd8caef8266549df33655437` (head `9c72d48`).
-3. Now: the [Week 3 run](#week-3-run) on `week3/runner-evals-ci`; no Week 2 card (2.1 to 2.3) is recorded as closed.
-4. Runner, cancel CLI, eval suite and CI are not built. Nothing is deployed.
-5. Next: Week 3 Task 1. Setup by hand: [local setup](#local-setup).
+1. Week 3 is **BLOCKED** at Task 1 (bounded runner): `reject_count` 2.
+2. Task 0 is accepted and pushed (`b5c33fc`). Week 2 is merged into `main` (`8bef317`).
+3. Task 1 code is uncommitted and not accepted; Tasks 2 and 3 are not started.
+4. Nothing is deployed. No Week 3 PR, merge or CI.
+5. Next: an Overlord decision on [the Task 1 block](#week-3-task-1-blocked).
 
 ## Current state
 
@@ -241,6 +241,15 @@ process.stdout.write(`scrypt:${salt.toString("hex")}:${key.toString("hex")}\n`);
 Run on an ephemeral PostgreSQL 16 cluster on port 55432, deleted afterwards: `bootstrap`, `up` twice, `\password` for the four roles, the tenant SQL, `token:create` for that tenant as `gatekeeper_token_admin`, and the hash command through a terminal. Its output was accepted by `loadApproverConfig` and `verifySecret`, and a wrong secret was not. There are no transaction hashes.
 
 NOT tested: an existing database holding real data, a server with TLS or production-mode values, a managed PostgreSQL service, and shells other than bash.
+
+## Week 3 Task 1: blocked
+
+- Rejection 1: several authenticated malformed calls were neither rate limited nor audited. Fixed and confirmed by the second reviewer.
+- Rejection 2: one tenant with a broken audit chain can still block the runner for every tenant. `claim` in `src/runner/executor.ts` takes the oldest task first, and the first fix only covered claims that write an audit row. Reproduced with 65 queued tasks for the broken tenant: another tenant's task was not claimed in 210 s.
+- Reviewer's proposed fix, tried only in its own copy: order claims by `COALESCE(lease_expires_at, created_at)`.
+- Also open (minor): at end of stdio input the database pools can close before handler audit rows are written, so those calls get no reply and no row.
+- The Owner approved `db/migrations/0003_*` plus one line in `scripts/migrate.sh` for the immutable-column trigger.
+- Not run on the rejected tree as evidence of acceptance: no card or gate is closed.
 
 ## Docs not yet matching these decisions
 
