@@ -51,6 +51,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+          # The runner's cached build can be older than the engines floor in package.json.
+          check-latest: true
 
       # Two packages have an install script: esbuild (checks its platform binary) and the
       # Inspector (does nothing when installed as a dependency, and is told to skip as well).

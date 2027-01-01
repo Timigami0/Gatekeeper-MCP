@@ -2,11 +2,11 @@
 
 **Snapshot**
 
-1. Week 3 run in progress: Tasks 0 and 1 are accepted and pushed on `week3/runner-evals-ci`.
-2. Week 2 is merged into `main` (`8bef317`).
-3. Tasks 2 (evals) and 3 (CI) are not yet accepted; no card is closed.
-4. Nothing is deployed. No Week 3 PR, merge or CI.
-5. Rejected Task 1 state is kept on `week3/task1-rejected-backup` (`9db20b7`, do not merge).
+1. Week 3 run ended: Tasks 0 to 3 accepted and pushed on `week3/runner-evals-ci`.
+2. Evals: 30/30 adversarial blocked, benign 0/20 flagged and 0/20 rejected, p95 within 150 ms.
+3. First GitHub Actions run passed on `0f29d70` (Node 24 and 26).
+4. No card is closed. Nothing is deployed, merged or opened as a PR for Week 3.
+5. Next: [Week 3 results](#week-3-results), then an Overlord decision on a PR. Stop before Week 4.
 
 ## Current state
 
@@ -256,6 +256,40 @@ Run the runner with `node --import tsx src/runner/executor.ts` (own process, gat
 Readings adopted (not Overlord decisions): runner steps are not charged to the 30/min bucket; a refused requester fails the task; stdio-enqueued tasks are failed without running; only `QUERY_FAILED` and `INTERNAL_ERROR` are retried; each execution costs one tool unit; lease 60 s, poll 1 s, 3 runs per step, deadline 3600 s; successful listing and discovery are neither charged nor audited.
 
 Open minor findings: no per-tenant fairness (each queued broken task delays others by about 1 s); a retried task queues behind work already waiting; stdio calls beyond the input buffer in a large burst get no audit row; stdio replies are mostly dropped at close; a token revoked during a step still gets that step committed; a cancel between approval and completion shows `CANCELLED` although the action was applied.
+
+## Week 3 results
+
+| Task | Commit | `reject_count` | Unit / integration at acceptance |
+| --- | --- | --- | --- |
+| 0, status and setup | `b5c33fc` | 0 | 723 / 235 |
+| 1, runner, cancel, three fixes | `01cff88` | 0 after reset (2 before it) | 723 / 313 |
+| 2, eval suite and end-to-end | `2761540` | 1 | 723 / 347 |
+| 3, CI, secret scan, drift check | `0f29d70` | 0 | 739 / 347 |
+
+- Backup of the rejected Task 1 state: `9db20b7` on `week3/task1-rejected-backup` (do not merge).
+- Evals: 30/30 adversarial blocked; benign 0/20 flagged, 0/20 rejected. Local p95 8 to 12 ms; CI p95 6 ms (Node 24) and 5 ms (Node 26). p95 times only `db_query_readonly`, 100 sequential loopback calls.
+- Before and after: the first eval run showed 21/30 because of a bug in the test runner. With that fixed and `src/` unchanged it showed 30/30, so no product fix was needed. Review then sharpened three cases that did not test their own guard (`ADV-SQL-03`, `ADV-SQL-09`, `ADV-INJ-03`).
+- [CI run on `0f29d70`](https://github.com/Timigami0/Gatekeeper-MCP/actions/runs/53181190030): both jobs passed, 739 unit and 347 integration. It ran Node 24.22.3 and 26.13.1, below the `engines` floor; the workflow now asks for the latest build.
+
+### Card closure
+
+- Card 2.1: its gate tests are reported present and passing; not re-verified item by item, so left open.
+- Card 2.3: open. There is no `npm run eval` or `evals/run.ts`, and the header casing check is not recorded in [`decisions.md`](decisions.md).
+- Cards 3.1 and 3.2: open. There is no `tests/unit/executor.test.ts`; those behaviours are tested in `runner.test.ts`.
+- Card 3.3: open. PostgreSQL 17 is not covered, and no test fails if the `check.sh` step is removed from the workflow.
+
+### Open minor findings from Tasks 2 and 3
+
+- The secret scan misses several common formats (for example AWS secret keys, unquoted lowercase YAML passwords, SQL `PASSWORD` literals) and does not read git history.
+- Two scan rules slow badly on very long lines.
+- No test goes red if unit-test failures are swallowed by `check.sh`.
+- The eval case count test depends on file order.
+- The injection cases assume invisible and bidi characters are stripped for matching only; returned data is unchanged. `requirements.md` can be read the other way (OP7).
+- The collation test moved to port 25434. A held port 55434 reproduced the start failure, but the earlier failures are not proven to have had that cause.
+
+### NOT tested
+
+PostgreSQL 17, a database with real TLS, production-mode boot, non-loopback or proxied HTTP, load, a real `kill -9` of the runner, several runner processes, Claude Code as a client. The `check-latest` change to the workflow was made after the CI run above and had not run when this was written. There are no transaction hashes.
 
 ## Docs not yet matching these decisions
 
@@ -691,13 +725,11 @@ Observed in `tests/integration/transports.test.ts`, with `legacy: 'reject'`:
 
 Not built or not accepted:
 
-- PostgreSQL 17, Neon or any pooler, a real TLS connection, Node 26, and CI.
+- PostgreSQL 17, Neon or any pooler, and a real TLS connection.
 - The compose file in `deploy/`: the official `postgres:16` image and its entrypoint did not run (no Docker). Only its shell script ran, with stand-ins for `gosu`, `install` and the entrypoint. The 448 MB `ulimit` with 128 MB `shared_buffers` was not measured.
 - Memory limits in real containers or cgroup v2, large tables, several gateway processes, and more than 2 active sessions on the server.
 - The collation check on PostgreSQL 17 (its builtin provider is refused by the condition, but was not run).
-- The cancel CLI and the bounded runner are not built (Week 3 Task 1). What the Week 2 run did not test is under [Week 2 results](#week-2-results).
-- The 30 adversarial cases, 20 benign cases, latency threshold, and Inspector CLI end-to-end run.
-- CI workflow.
+- What later runs did not test is under [Week 2 results](#week-2-results) and [Week 3 results](#week-3-results).
 
 External facts still TO VERIFY:
 
