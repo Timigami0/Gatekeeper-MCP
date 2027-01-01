@@ -3,15 +3,15 @@
 **Snapshot**
 
 1. Week 1 (Task 0, Cards 1.1 to 1.3) is done and merged into `main` (`6d415dc`).
-2. [Week 2 run](#week-2-results) ended: Tasks 0 to 3 accepted and pushed on `week2/policy-hitl-http`.
-3. No Week 2 card (2.1 to 2.3) is closed; runner and cancel (Card 3.x) are not built.
-4. Nothing is deployed. No Week 2 PR, merge or CI.
-5. Next: [human steps](#human-steps) and [open minor findings](#open-minor-findings).
+2. Week 2 is merged: [PR #3](#week-2-results), merge commit `8bef3171ac5ebddcdd8caef8266549df33655437` (head `9c72d48`).
+3. Now: the [Week 3 run](#week-3-run) on `week3/runner-evals-ci`; no Week 2 card (2.1 to 2.3) is recorded as closed.
+4. Runner, cancel CLI, eval suite and CI are not built. Nothing is deployed.
+5. Next: Week 3 Task 1. Setup by hand: [local setup](#local-setup).
 
 ## Current state
 
-- Phase: Week 2 day run, ended. See [Week 2 results](#week-2-results).
-- Merged: the docs via PR #1 (merge commit `bec39c2`), and Week 1 via PR #2, squash-merged as commit `6d415dc469127919ae8e7ca30ff736df6d68cb0f` from head `f631a92`. Branch `week1/foundation-core` is kept. Earlier "nothing is merged" statements are stale.
+- Phase: Week 3 run. See [Week 3 run](#week-3-run).
+- Merged: the docs via PR #1 (merge commit `bec39c2`), and Week 1 via PR #2, squash-merged as commit `6d415dc469127919ae8e7ca30ff736df6d68cb0f` from head `f631a92`. Branch `week1/foundation-core` is kept. Week 2 was merged into `main` via PR #3, merge commit `8bef3171ac5ebddcdd8caef8266549df33655437`, from head `9c72d48`. Earlier "nothing is merged" and "no PR" statements are stale.
 - Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Card 1.1 (`44b5d30`), Card 1.2 (`932e191`) and Card 1.3 passed independent review, Card 1.3 after five rejections. Cards 2.1 to 4.3 are not recorded as closed; the accepted Week 2 work is under [Week 2 results](#week-2-results).
 - `b582798` (first design), `b4617c8` (rejected redesign) and `16240b2` (the last rejected state) are pushed backups of rejected code; none of them is a state to merge on its own.
 - `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, then 2 (BLOCKED), reset to 0 by the Overlord for this pass, now 1 (kept at 1 for the final fix round; a second rejection blocks the card). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
@@ -99,7 +99,7 @@ The run has ended. No BACKLOG card or gate is closed by this record. There are n
 | 2, task tools, token CLIs, approve | `e3b9692` | 0 | Accepted. Unit 712, integration 209 |
 | 3, HTTP transport | `ce166a0` | 0 | Accepted. Unit 723, integration 235 |
 
-4 of the 6 pushes were used before the push of this status record. No PR, merge, deploy or CI.
+4 of the 6 pushes were used before the push of this status record. The run itself opened no PR and did no merge. Afterwards the branch (head `9c72d48`) was merged into `main` via PR #3, merge commit `8bef3171ac5ebddcdd8caef8266549df33655437`. There is still no deploy or CI.
 
 No Week 2 card is closed, 2.2 included. Cards 2.1 and 2.3 also have work outside this run: `evals/` (runner, adversarial and benign cases, `mcp06`) is outside this run's write scope, and header casing verification is not recorded in [`decisions.md`](decisions.md). There is no runner or cancel (Card 3.x).
 
@@ -145,12 +145,102 @@ Fixed: a BC-date edit is now detected.
 
 ### Human steps
 
-These files are outside this run's write scope.
+The four steps left by the Week 2 run, and where they stand after Week 3 Task 0:
 
-- Add to `.env.example`, the README and `deploy/`: `APPROVAL_INBOX_DIR`, `APPROVER_DATABASE_URL`, `APPROVER_OPERATOR_ID`, `ADMIN_APPROVE_SECRET_HASH`, `ADMIN_APPROVE_SECRET`, `APPROVAL_TOKEN`, `TOKEN_ADMIN_DATABASE_URL`, `TOKEN_ADMIN_OPERATOR_ID`, `GATEKEEPER_HTTP_HOST`, `GATEKEEPER_HTTP_PORT`, `GATEKEEPER_HTTP_ALLOWED_HOSTS`, `GATEKEEPER_HTTP_ALLOWED_ORIGINS`, and the `start:http` script.
-- `ADMIN_APPROVE_SECRET_HASH` has the format `scrypt:<salt hex>:<key hex>` (N=32768, r=8, p=1, 32-byte key). No command generates it.
-- Re-apply `db/roles.sql` on existing databases.
-- No command creates a tenant.
+- The environment variables and the `start:http` script: added to `.env.example` and `package.json`. The README and `deploy/` are still not updated.
+- `ADMIN_APPROVE_SECRET_HASH`: [local setup](#local-setup) has a command that prints it.
+- Re-apply `db/roles.sql` on existing databases: still a step for each database, see [local setup](#local-setup).
+- Creating a tenant: there is still no CLI; [local setup](#local-setup) has the SQL.
+
+## Week 3 run
+
+Branch `week3/runner-evals-ci`, off `main` at `8bef317`. At most 6 pushes. No merge, no deploy, no tags. Stop before Week 4.
+
+The Overlord's task mapping differs from [`tasks/BACKLOG.md`](../tasks/BACKLOG.md):
+
+| Task | Brief calls it | Content |
+| --- | --- | --- |
+| 0 | | This status sync, `.env.example`, the `start:http` and `cancel` scripts |
+| 1 | Card 3.1 | Bounded runner, including the bounds BACKLOG puts in Card 3.2; cancel CLI; [minor items](#minor-items-not-blocking) 39 and 40; fixes for three Week 2 findings (below) |
+| 2 | Card 3.2 | Eval suite of 30 adversarial and 20 benign cases, and the end-to-end run |
+| 3 | Card 3.3 | CI |
+
+The three Week 2 findings that Task 1 fixes (see [open minor findings](#open-minor-findings)):
+
+- An expired approval leaves the task stuck in `AWAITING_APPROVAL`.
+- The requester and tenant columns of a task can be repointed.
+- Malformed calls are neither charged nor audited.
+
+`npm run cancel` points at `src/cli/cancel.ts`, which does not exist until Task 1, so the script fails until then.
+
+## Local setup
+
+For a local PostgreSQL 16 without TLS, from the repository root, in bash, after `npm ci`. The server and the CLIs need `NODE_ENV=development` there: with any other value they require verified TLS. [`.env.example`](../.env.example) lists the variables of each process. `<...>` marks a value to fill in.
+
+### 1. Administrator connection
+
+A database administrator that no runtime process uses. The password is read without echo and stays out of shell history.
+
+```bash
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=<administrator>
+read -rsp 'Administrator password: ' PGPASSWORD && echo && export PGPASSWORD
+```
+
+### 2. Databases, and `db/roles.sql`
+
+On an existing database, `up` is the step that re-applies `db/roles.sql`: it skips applied migrations and then runs the file, which is safe to repeat.
+
+```bash
+bash scripts/migrate.sh up
+```
+
+On a new server, run `bash scripts/migrate.sh bootstrap` before `up`, and optionally `bash scripts/migrate.sh seed` after it (synthetic test data). `gatekeeper_analytics` must use collation `C` or `POSIX`, or `up` fails with `ANALYTICS_COLLATION_UNSAFE`: initialize a new cluster with `--locale=C`.
+
+The roles are created without passwords. On a new server, set one for each. `psql` prompts without echo. Use 16 characters or more.
+
+```bash
+psql -X -d gatekeeper_app -c '\password gatekeeper_app_rw'
+psql -X -d gatekeeper_app -c '\password gatekeeper_ro'
+psql -X -d gatekeeper_app -c '\password gatekeeper_approver'
+psql -X -d gatekeeper_app -c '\password gatekeeper_token_admin'
+```
+
+### 3. Tenant
+
+Only the administrator can insert into `tenants`: none of the four roles has that grant. The `tenants_audit_head` trigger creates the tenant's `tenant_audit_heads` row, so insert nothing else. The printed id is the `--tenant` of `npm run token:create` and `GATEKEEPER_STDIO_TENANT_ID`.
+
+```bash
+psql -X -q -v ON_ERROR_STOP=1 -v tenant_name='Local dev' -d gatekeeper_app <<'SQL'
+INSERT INTO public.tenants (name) VALUES (:'tenant_name') RETURNING id;
+SQL
+unset PGPASSWORD
+```
+
+### 4. Approval secret hash
+
+Prints the value of `ADMIN_APPROVE_SECRET_HASH`. The secret is typed at a hidden prompt and piped to Node, so it is in no argument list, exported variable, file or shell history. Use a random secret of 16 characters or more, and set the printed value in the approver's environment only.
+
+```bash
+( IFS= read -rsp 'Approval secret: ' s && echo >&2 && printf '%s' "$s" | node --import tsx --input-type=module -e '
+import { randomBytes, scryptSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { SCRYPT, SCRYPT_KEY_BYTES } from "./src/config/approverEnv.ts";
+const secret = readFileSync(0, "utf8");
+if (secret.length < 16) {
+  process.stderr.write("use 16 characters or more\n");
+  process.exit(1);
+}
+const salt = randomBytes(16);
+const key = scryptSync(secret, salt, SCRYPT_KEY_BYTES, SCRYPT);
+process.stdout.write(`scrypt:${salt.toString("hex")}:${key.toString("hex")}\n`);
+' )
+```
+
+### Checked for these steps
+
+Run on an ephemeral PostgreSQL 16 cluster on port 55432, deleted afterwards: `bootstrap`, `up` twice, `\password` for the four roles, the tenant SQL, `token:create` for that tenant as `gatekeeper_token_admin`, and the hash command through a terminal. Its output was accepted by `loadApproverConfig` and `verifySecret`, and a wrong secret was not. There are no transaction hashes.
+
+NOT tested: an existing database holding real data, a server with TLS or production-mode values, a managed PostgreSQL service, and shells other than bash.
 
 ## Docs not yet matching these decisions
 
@@ -590,7 +680,7 @@ Not built or not accepted:
 - The compose file in `deploy/`: the official `postgres:16` image and its entrypoint did not run (no Docker). Only its shell script ran, with stand-ins for `gosu`, `install` and the entrypoint. The 448 MB `ulimit` with 128 MB `shared_buffers` was not measured.
 - Memory limits in real containers or cgroup v2, large tables, several gateway processes, and more than 2 active sessions on the server.
 - The collation check on PostgreSQL 17 (its builtin provider is refused by the condition, but was not run).
-- The cancel CLI and the bounded runner are not built. What the Week 2 run did not test is under [Week 2 results](#week-2-results).
+- The cancel CLI and the bounded runner are not built (Week 3 Task 1). What the Week 2 run did not test is under [Week 2 results](#week-2-results).
 - The 30 adversarial cases, 20 benign cases, latency threshold, and Inspector CLI end-to-end run.
 - CI workflow.
 
