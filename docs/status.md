@@ -2,11 +2,11 @@
 
 **Snapshot**
 
-1. Week 3 is **BLOCKED** at Task 1 (bounded runner): `reject_count` 2.
-2. Task 0 is accepted and pushed (`b5c33fc`). Week 2 is merged into `main` (`8bef317`).
-3. Task 1 code is uncommitted and not accepted; Tasks 2 and 3 are not started.
+1. Week 3 run in progress: Tasks 0 and 1 are accepted and pushed on `week3/runner-evals-ci`.
+2. Week 2 is merged into `main` (`8bef317`).
+3. Tasks 2 (evals) and 3 (CI) are not yet accepted; no card is closed.
 4. Nothing is deployed. No Week 3 PR, merge or CI.
-5. Next: an Overlord decision on [the Task 1 block](#week-3-task-1-blocked).
+5. Rejected Task 1 state is kept on `week3/task1-rejected-backup` (`9db20b7`, do not merge).
 
 ## Current state
 
@@ -242,14 +242,20 @@ Run on an ephemeral PostgreSQL 16 cluster on port 55432, deleted afterwards: `bo
 
 NOT tested: an existing database holding real data, a server with TLS or production-mode values, a managed PostgreSQL service, and shells other than bash.
 
-## Week 3 Task 1: blocked
+## Week 3 Task 1: accepted
 
-- Rejection 1: several authenticated malformed calls were neither rate limited nor audited. Fixed and confirmed by the second reviewer.
-- Rejection 2: one tenant with a broken audit chain can still block the runner for every tenant. `claim` in `src/runner/executor.ts` takes the oldest task first, and the first fix only covered claims that write an audit row. Reproduced with 65 queued tasks for the broken tenant: another tenant's task was not claimed in 210 s.
-- Reviewer's proposed fix, tried only in its own copy: order claims by `COALESCE(lease_expires_at, created_at)`.
-- Also open (minor): at end of stdio input the database pools can close before handler audit rows are written, so those calls get no reply and no row.
-- The Owner approved `db/migrations/0003_*` plus one line in `scripts/migrate.sh` for the immutable-column trigger.
-- Not run on the rejected tree as evidence of acceptance: no card or gate is closed.
+The block at `reject_count` 2 was lifted by the Overlord, who reset it to 0 for a targeted fix pass and raised the Week 3 push cap to 8.
+
+- Rejection 1 (fixed): several authenticated malformed calls were neither rate limited nor audited.
+- Rejection 2 (fixed): a tenant with a broken audit chain could starve other tenants in the runner's claim order. Stdio close could also drop audit rows.
+- Accepted by a fresh reviewer: unit 723, integration 313, `scripts/check.sh` exit 0. No dependency changed.
+- Approved for this task: `db/migrations/0003_*` plus one line in `scripts/migrate.sh`.
+
+Run the runner with `node --import tsx src/runner/executor.ts` (own process, gateway environment, `APPROVAL_INBOX_DIR` required). There is no npm script for it. `npm run cancel -- <taskId>` uses the approver role and secret.
+
+Readings adopted (not Overlord decisions): runner steps are not charged to the 30/min bucket; a refused requester fails the task; stdio-enqueued tasks are failed without running; only `QUERY_FAILED` and `INTERNAL_ERROR` are retried; each execution costs one tool unit; lease 60 s, poll 1 s, 3 runs per step, deadline 3600 s; successful listing and discovery are neither charged nor audited.
+
+Open minor findings: no per-tenant fairness (each queued broken task delays others by about 1 s); a retried task queues behind work already waiting; stdio calls beyond the input buffer in a large burst get no audit row; stdio replies are mostly dropped at close; a token revoked during a step still gets that step committed; a cancel between approval and completion shows `CANCELLED` although the action was applied.
 
 ## Docs not yet matching these decisions
 

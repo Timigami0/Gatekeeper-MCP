@@ -8,8 +8,6 @@
  * token and the operator's environment and run this command itself.
  */
 import { randomUUID } from 'node:crypto';
-import { createInterface } from 'node:readline';
-import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import type pg from 'pg';
 import { hashToken } from '../auth/principal.js';
@@ -19,7 +17,7 @@ import { exportSummary, payloadHash, type ExportSummary } from '../policy/approv
 import { appendAuditInTransaction, hashArgs, inTransaction } from '../policy/audit.js';
 import { canonicalJson } from '../policy/manifest.js';
 import { actionSchema, type exportPayload, type updateStatusPayload } from '../policy/schemas.js';
-import { Refusal, isMain, runCli, sayTo, withDatabase, type Say } from './common.js';
+import { Refusal, isMain, readLine, runCli, sayTo, secretFrom, withDatabase, type Say } from './common.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_HASH = /^[0-9a-f]{64}$/;
@@ -33,27 +31,6 @@ export interface ApproveIo {
   /** Test seams, not options: replaces the prompt, and pauses once the task row is locked. */
   readonly confirm?: () => Promise<boolean>;
   readonly afterTaskLock?: () => Promise<void>;
-}
-
-/** One line from stdin, or '' at end of input. `hidden` suppresses the terminal echo. */
-function readLine(stdin: NodeJS.ReadableStream, hidden: boolean): Promise<string> {
-  const sink = new Writable({ write: (_chunk, _encoding, done) => done() });
-  const lines = createInterface(hidden ? { input: stdin, output: sink, terminal: true } : { input: stdin, terminal: false });
-  return new Promise((resolve) => {
-    lines.once('line', (line) => {
-      resolve(line);
-      lines.close();
-    });
-    lines.once('close', () => resolve(''));
-  });
-}
-
-async function secretFrom({ env, stdin, isTTY, say }: ApproveIo, name: string): Promise<string> {
-  const value = env[name];
-  if (value !== undefined && value !== '') return value;
-  if (!isTTY) return '';
-  say(`${name}:`);
-  return readLine(stdin, true);
 }
 
 /** Refuses anything but the id and the one flag. Nothing given is ever echoed. */
@@ -194,13 +171,14 @@ async function apply(
           )
         ).rows[0]
       : undefined;
-  // Read without a lock: a revocation committing after this read is not seen. NULL (stdio)
-  // matches no row, so it fails closed (OQ14).
+  // The row has to be the task's requester: same token, tenant and actor. Read without a lock:
+  // a revocation committing after this read is not seen. NULL (stdio) matches no row (OQ14).
   const requester = (
     await client.query<{ scopes: string[] }>(
       `SELECT scopes FROM public.api_tokens
-        WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > clock_timestamp()`,
-      [task.requested_by_token_id, task.tenant_id],
+        WHERE id = $1 AND tenant_id = $2 AND actor_id = $3
+          AND revoked_at IS NULL AND expires_at > clock_timestamp()`,
+      [task.requested_by_token_id, task.tenant_id, task.requested_by_actor_id],
     )
   ).rows[0];
 

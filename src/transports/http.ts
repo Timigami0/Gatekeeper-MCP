@@ -5,7 +5,9 @@
  * (413), per-IP shedder (429), bearer token (401), then the SDK's check of the
  * MCP-Protocol-Version, Mcp-Method and Mcp-Name headers against the body (400). The SDK builds
  * a server only after that check, and server.ts then takes the one call from the token's
- * bucket (429), checks scope (403) and writes the audit row (503 if it cannot).
+ * bucket (429), checks scope (403) and writes the audit row (503 if it cannot). Any other
+ * authenticated request that no handler takes is charged and audited here, except a
+ * notification, a header mismatch and a successful listing.
  *
  * Run as a program it listens on 127.0.0.1 unless configured otherwise. There is no TLS here
  * and no anonymous mode. Nothing is written to stdout.
@@ -23,7 +25,7 @@ import { createDropCounter, type DropCounter } from '../log/dropCounter.js';
 import { createLogger, type Logger } from '../log/logger.js';
 import { AUDIT_UNAVAILABLE } from '../policy/audit.js';
 import { createIpShedder, type IpShedder } from '../policy/rateLimit.js';
-import { buildServer, sdkLogger, type ServerDeps } from '../server.js';
+import { UNAUDITED_METHODS, buildServer, recordUnhandled, sdkLogger, type ServerDeps } from '../server.js';
 
 export const MCP_PATH = '/mcp';
 export const MAX_BODY_BYTES = 32 * 1024;
@@ -72,6 +74,28 @@ const refusal = (status: number, code: string): Response => Response.json({ code
 interface Exchange {
   readonly principal: Principal;
   outcome?: string;
+  /** Set when a handler took the call, which then charged and audited it. */
+  called?: boolean;
+}
+
+/** The SDK's code for headers and body that disagree. */
+const HEADER_MISMATCH = -32020;
+
+/**
+ * Whether an authenticated request that no handler took is nevertheless neither charged nor
+ * audited: a real notification (202), a header/body mismatch, which is rejected before any
+ * audit write (REQ-AUD-001), and a listing or discovery that succeeded. A body over the cap
+ * never gets here: node() answers it 413 before this handler runs.
+ */
+async function isExempt(method: string, response: Response): Promise<boolean> {
+  if (response.status === 202) return true;
+  if (response.status !== 200 && response.status !== 400) return false;
+  const body = (await response
+    .clone()
+    .json()
+    .catch(() => undefined)) as { result?: unknown; error?: { code?: unknown } } | undefined;
+  if (response.status === 400) return body?.error?.code === HEADER_MISMATCH;
+  return UNAUDITED_METHODS.has(method) && body?.result !== undefined;
 }
 
 /** A host name with an optional port, and nothing a URL parser would read another way. */
@@ -93,7 +117,14 @@ export function createHttpHandler(deps: ServerDeps, options: HttpOptions = {}) {
       const exchange = authInfo?.extra?.['exchange'] as Exchange | undefined;
       // Fail closed: a server is never built without an identity.
       if (exchange === undefined) throw new Error('request without a principal');
-      return build({ ...deps, onOutcome: (outcome) => (exchange.outcome = outcome) }, exchange.principal);
+      return build(
+        {
+          ...deps,
+          onOutcome: (outcome) => (exchange.outcome = outcome),
+          onCall: () => (exchange.called = true),
+        },
+        exchange.principal,
+      );
     },
     { legacy: 'reject', maxRequestBodySize: MAX_BODY_BYTES, logger: sdkLogger(deps.logger), onerror: report },
   );
@@ -112,11 +143,17 @@ export function createHttpHandler(deps: ServerDeps, options: HttpOptions = {}) {
       drops.add('unauthorized');
       return refusal(401, 'UNAUTHORIZED');
     }
-    if (UNSERVED_METHODS.has(request.headers.get('mcp-method') ?? '')) return refusal(404, 'METHOD_NOT_SERVED');
+    const method = request.headers.get('mcp-method') ?? '';
     const exchange: Exchange = { principal };
-    const response = await mcp.fetch(request, {
-      authInfo: { token: '', clientId: principal.actorId, scopes: [...principal.scopes], extra: { exchange } },
-    });
+    const response = UNSERVED_METHODS.has(method)
+      ? refusal(404, 'METHOD_NOT_SERVED')
+      : await mcp.fetch(request, {
+          authInfo: { token: '', clientId: principal.actorId, scopes: [...principal.scopes], extra: { exchange } },
+        });
+    // Whatever the SDK did with it, a request no handler took is still one of the token's calls.
+    if (exchange.called !== true && !(await isExempt(method, response))) {
+      exchange.outcome = await recordUnhandled(deps, principal, method, request.headers.get('mcp-name'));
+    }
     const status = STATUS_OF.get(exchange.outcome ?? '');
     return status === undefined ? response : refusal(status, exchange.outcome!);
   };

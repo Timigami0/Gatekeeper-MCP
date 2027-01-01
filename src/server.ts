@@ -42,9 +42,22 @@ export interface ServerDeps {
   readonly inboxDir?: string | undefined;
   /** Told the outcome of each call that reached this server, so that HTTP can set a status. */
   readonly onOutcome?: (outcome: string) => void;
+  /**
+   * Told that a call is being handled, and so charged and audited, by this server. `done`
+   * settles once its work and its audit row have been attempted.
+   */
+  readonly onCall?: (done: Promise<unknown>) => void;
   /** A pause for tests, right after task_request_action has locked the task row. */
   readonly afterTaskLock?: () => Promise<void>;
 }
+
+/** Methods that are not calls: when they succeed they are neither charged nor audited. */
+export const UNAUDITED_METHODS: ReadonlySet<string> = new Set([
+  'server/discover',
+  'tools/list',
+  'resources/list',
+  'resources/templates/list',
+]);
 
 /** Without this the SDK logs through the global logger, whose debug level writes to stdout. */
 export function sdkLogger(logger: Logger) {
@@ -72,13 +85,9 @@ function hashable(value: unknown): unknown {
   }
 }
 
-export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
-  const { analytics, app, auditKey, logger } = deps;
-  const server = new McpServer(SERVER_INFO, {
-    capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
-    logger: sdkLogger(logger),
-  });
-  const has = principal.scopes.has.bind(principal.scopes);
+/** The pipeline every call goes through, for one principal. */
+function pipeline(deps: ServerDeps, principal: Principal) {
+  const { app, auditKey, logger } = deps;
 
   /** The code that stops a call before any work is done, if there is one. */
   async function stopCode(permitted: boolean): Promise<string | undefined> {
@@ -102,7 +111,9 @@ export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
   async function audited<T extends Audited>(
     ...call: Parameters<typeof runAudited<T>>
   ): Promise<T> {
-    const done = await runAudited<T>(...call);
+    const running = runAudited<T>(...call);
+    deps.onCall?.(running);
+    const done = await running;
     deps.onOutcome?.(done.outcome);
     return done;
   }
@@ -174,6 +185,41 @@ export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
     return done;
   }
 
+  return audited;
+}
+
+/**
+ * Charges and audits an authenticated message that no handler took: an unknown tool, resource
+ * or method, or anything the SDK or transport refused. The row names one of three fixed kinds;
+ * the caller's strings go only into the keyed HMAC. Resolves to the outcome recorded.
+ */
+export async function recordUnhandled(
+  deps: ServerDeps,
+  principal: Principal,
+  method: string | null,
+  name: unknown,
+): Promise<string> {
+  const kind = method === 'tools/call' || method === 'resources/read' ? method : 'unknown_method';
+  const done = await pipeline(deps, principal)<Audited>(
+    kind,
+    { method, name: typeof name === 'string' ? name : null },
+    true,
+    async () => ({ outcome: 'MALFORMED_CALL' }),
+    (code) => ({ outcome: code }),
+  );
+  return done.outcome;
+}
+
+export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
+  const { analytics, app, logger } = deps;
+  const server = new McpServer(SERVER_INFO, {
+    capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
+    logger: sdkLogger(logger),
+  });
+  const has = principal.scopes.has.bind(principal.scopes);
+
+  const audited = pipeline(deps, principal);
+
   const tool = async (
     name: string,
     args: unknown,
@@ -182,12 +228,11 @@ export function buildServer(deps: ServerDeps, principal: Principal): McpServer {
   ) => (await audited(name, args, permitted, work, refused)).result;
 
   /**
-   * The SDK refuses arguments that fail the schema before any handler runs. For a token caller
-   * such a call still goes through `audited`: it costs one call of the bucket and leaves a row.
-   * A handler never runs for it, so no call is charged twice. stdio is left as it was.
+   * The SDK refuses arguments that fail the schema before any handler runs. Such a call still
+   * goes through `audited`: it costs one call of a token's bucket and leaves a row. A handler
+   * never runs for it, so no call is charged twice. stdio has no bucket (SD2), only the row.
    */
   function checked<C extends { inputSchema: z.ZodType }>(name: keyof typeof TOOLS, config: C, permitted: boolean): C {
-    if (principal.tokenId === null) return config;
     const standard = config.inputSchema['~standard'];
     const validate = async (value: unknown) => {
       const result = await standard.validate(value);

@@ -32,3 +32,13 @@ export async function newToken(tenantId: string, { scopes = ['read:db'], expires
   );
   return { token, id: rows[0]!.id };
 }
+
+/** What no role can do by UPDATE since 0003: the owner lifts the trigger, for one statement. */
+export const forceTaskIdentity = (sql: string, values: unknown[]) =>
+  withClient(connection('gatekeeper_app'), async (client) => {
+    await client.query('BEGIN');
+    await client.query('ALTER TABLE tasks DISABLE TRIGGER tasks_identity_immutable');
+    await client.query(sql, values);
+    await client.query('ALTER TABLE tasks ENABLE ALWAYS TRIGGER tasks_identity_immutable');
+    await client.query('COMMIT');
+  });

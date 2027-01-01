@@ -37,6 +37,7 @@ run_psql() {
 migrations=(
   'gatekeeper_analytics 0001_analytics_init'
   'gatekeeper_app 0002_app_init'
+  'gatekeeper_app 0003_task_identity_immutable'
 )
 
 # Applies or rolls back one migration and records it, in a single transaction. The

@@ -49,7 +49,8 @@ export async function taskGetStatus(
     approvals: approvals.rows.map((approval) => ({
       approvalId: approval.id,
       actionType: approval.action_type,
-      status: approval.status,
+      // The runner's role cannot write approvals, so a lapsed one is reported from its expiry.
+      status: approval.status === 'PENDING' && approval.expired ? 'EXPIRED' : approval.status,
       expired: approval.expired,
       resultSummary: visible(approval.result_summary),
     })),

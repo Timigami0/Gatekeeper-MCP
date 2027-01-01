@@ -1,4 +1,4 @@
-/** Records a task and its steps. Nothing runs them yet. */
+/** Records a task and its steps. src/runner/executor.ts runs them. */
 import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import type { z } from 'zod';
@@ -8,7 +8,7 @@ import type { taskEnqueueInput } from '../policy/schemas.js';
 import type { Transact } from '../server.js';
 import { refused, succeeded, type ToolOutcome } from './result.js';
 
-/** No duration is specified (TBD). The runner will enforce this. */
+/** No duration is specified (TBD); one hour is a reading. The runner enforces it. */
 export const TASK_DEADLINE_SECONDS = 3600;
 
 interface TaskRow {

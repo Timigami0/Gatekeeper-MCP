@@ -70,7 +70,12 @@ export const taskRequestActionInput = z
   .strictObject({ taskId: z.uuid(), ...actionFields })
   .refine(payloadFitsAction, MISFIT);
 
-const step = z.discriminatedUnion('type', [
+/** No transition leads out of these (REQ-RUN-008; REJECTED is a reading). */
+export const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  'COMPLETED', 'HALTED_BUDGET', 'FAILED', 'CANCELLED', 'EXPIRED', 'REJECTED',
+]);
+
+export const taskStep = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('QUERY_ANALYTICS'),
     sql: storable(MAX_SQL_CHARS),
@@ -90,7 +95,7 @@ export const taskEnqueueInput = z
     title: storable(200),
     description: storable(MAX_SQL_CHARS, 0),
     acceptanceCriteria: z.array(storable(500)).min(1).max(20),
-    steps: z.array(step).min(1).max(MAX_STEPS),
+    steps: z.array(taskStep).min(1).max(MAX_STEPS),
     maxSteps: z.number().int().min(1).max(MAX_STEPS),
     maxToolUnits: z.number().int().min(1).max(MAX_TOOL_UNITS),
     idempotencyKey: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
