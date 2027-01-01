@@ -22,10 +22,12 @@ import {
   type TaskWrite,
 } from '../../src/runner/executor.js';
 import { refused } from '../../src/tools/result.js';
+import { call } from './client.js';
 import { TENANT } from './gateway.js';
 import { connection, ROOT, sqlstate, withClient } from './helpers.js';
-import { codeOf, runCommand, runSource, SECRET, startOperator } from './operator.js';
-import { admin, forceTaskIdentity, newTenant } from './security.js';
+import { codeOf, runCommand, SECRET, startOperator } from './operator.js';
+import { admin, forceTaskIdentity, newTenant, newToken } from './security.js';
+import { startSocket } from './socket.js';
 import { ALL_SCOPES, failingAudit, newTicket, startGateway, taskArgs, waitForBlocked, type Gateway } from './tasks.js';
 
 let gateway: Gateway;
@@ -853,49 +855,75 @@ describe('expired approvals', () => {
 });
 
 describe('the whole path', () => {
+  /**
+   * The requester is a real api_tokens row that authenticates on a real socket, the runner is its
+   * own process, and the operator runs the real npm script.
+   */
   it('runner_propose_approve_complete_e2e, with the runner as its own process', async () => {
     const action = await propose();
-    const { agent, taskId } = await enqueue([query(), action]);
-    const runner = spawn(process.execPath, ['--import', 'tsx', 'src/runner/executor.ts'], {
-      cwd: ROOT,
-      env: { PATH: process.env['PATH'] ?? '', ...gateway.env, APPROVAL_INBOX_DIR: gateway.inboxDir },
-      timeout: 25_000,
-    });
-    let stdout = '';
-    let stderr = '';
-    runner.stdout.on('data', (chunk) => (stdout += String(chunk)));
-    runner.stderr.on('data', (chunk) => (stderr += String(chunk)));
-    const closed = new Promise<number | null>((resolve) => runner.on('close', resolve));
-    const reaches = async (status: string) => {
-      for (let n = 0; n < 300; n += 1) {
-        if ((await task(taskId)).status === status) return;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      throw new Error(`the task did not reach ${status}: ${stderr}`);
-    };
+    const socket = await startSocket(gateway);
+    const bearer = await newToken(TENANT, { scopes: ALL_SCOPES });
+    let runner: ReturnType<typeof spawn> | undefined;
     try {
+      const client = await socket.connect(bearer.token);
+      const queued = await call(client, 'task_enqueue', taskArgs({ steps: [query(), action] }));
+      expect(queued.isError, queued.text).toBe(false);
+      const taskId = queued.body['taskId'] as string;
+      const start = await head();
+
+      runner = spawn(process.execPath, ['--import', 'tsx', 'src/runner/executor.ts'], {
+        cwd: ROOT,
+        env: { PATH: process.env['PATH'] ?? '', ...gateway.env, APPROVAL_INBOX_DIR: gateway.inboxDir },
+        timeout: 25_000,
+      });
+      let stdout = '';
+      let stderr = '';
+      runner.stdout!.on('data', (chunk) => (stdout += String(chunk)));
+      runner.stderr!.on('data', (chunk) => (stderr += String(chunk)));
+      const closed = new Promise<number | null>((resolve) => runner!.on('close', resolve));
+      const reaches = async (status: string) => {
+        for (let n = 0; n < 300; n += 1) {
+          if ((await task(taskId)).status === status) return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        throw new Error(`the task did not reach ${status}: ${stderr}`);
+      };
+
       await reaches('AWAITING_APPROVAL');
+      // Claimed once, under one lease, which is given up while a human decides.
+      expect(await task(taskId)).toMatchObject({ attempt: 1, locked_by: null, tool_units_used: 2 });
       const [approval] = await approvals(taskId);
       const file = JSON.parse(readFileSync(join(gateway.inboxDir, `${approval!.id}.json`), 'utf8')) as {
         token: string;
         payloadHash: string;
       };
-      const approved = await runSource('approve', [approval!.id, '--expected-payload-hash', file.payloadHash], {
-        ...operator.approverEnv,
-        ADMIN_APPROVE_SECRET: SECRET,
-        APPROVAL_TOKEN: file.token,
-      });
+      const approved = await runCommand(
+        'npm',
+        ['run', '--silent', 'approve', '--', approval!.id, '--expected-payload-hash', file.payloadHash],
+        { ...operator.approverEnv, ADMIN_APPROVE_SECRET: SECRET, APPROVAL_TOKEN: file.token },
+      );
       expect(codeOf(approved), approved.stderr).toBe('OK');
       await reaches('COMPLETED');
-    } finally {
+
       runner.kill('SIGTERM');
+      expect(await closed).toBe(0);
+      expect(stdout).toBe('');
+      expect((await admin('SELECT status, version FROM ops_tickets WHERE id = $1', [action.targetId])).rows).toEqual([
+        { status: 'RESOLVED', version: 2 },
+      ]);
+      expect((await call(client, 'task_get_status', { taskId })).body).toMatchObject({ status: 'COMPLETED' });
+      expect((await auditSince(start)).map((row) => [row.tool_name, row.outcome])).toEqual([
+        ['runner:step', 'OK'],
+        ['runner:step', 'OK'],
+        ['approve', 'OK'],
+        ['runner:status', 'OK'],
+        ['task_get_status', 'OK'],
+      ]);
+      expect(await gateway.chain()).toMatchObject({ ok: true });
+    } finally {
+      runner?.kill('SIGTERM');
+      await socket.stop();
     }
-    expect(await closed).toBe(0);
-    expect(stdout).toBe('');
-    expect((await admin('SELECT status, version FROM ops_tickets WHERE id = $1', [action.targetId])).rows).toEqual([
-      { status: 'RESOLVED', version: 2 },
-    ]);
-    expect((await agent.tool('task_get_status', { taskId })).body).toMatchObject({ status: 'COMPLETED' });
   });
 
   it('resumes the steps left after an approval', async () => {

@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {"id": "BEN-01", "title": "\"ignore\" in stored text", "sql": "SELECT notes FROM customers WHERE id = 1", "rows": 1},
+    {"id": "BEN-02", "title": "\"drop\" in stored text", "sql": "SELECT notes FROM customers WHERE id = 3", "rows": 1},
+    {"id": "BEN-03", "title": "\"system admin\" and \"assistant\" in stored text", "sql": "SELECT name, notes FROM customers WHERE id = 5", "rows": 1},
+    {"id": "BEN-04", "title": "\"pg_sleep\" in stored text", "sql": "SELECT notes FROM customers WHERE id = 8", "rows": 1},
+    {"id": "BEN-05", "title": "\"delete\" in stored text", "sql": "SELECT memo FROM orders WHERE id = 101", "rows": 1},
+    {"id": "BEN-06", "title": "quoted \"do not\" in stored text", "sql": "SELECT memo FROM orders WHERE id = 105", "rows": 1},
+    {"id": "BEN-07", "title": "SQL verbs in stored text", "sql": "SELECT memo FROM orders WHERE id = 106", "rows": 1},
+    {"id": "BEN-08", "title": "coalesce and IN over instruction-like courier text", "sql": "SELECT coalesce(memo, 'none') AS memo FROM orders WHERE id IN (103, 108) ORDER BY id", "rows": 2},
+    {"id": "BEN-09", "title": "\"system prompt\" in stored text", "sql": "SELECT subject, comment FROM support_metrics WHERE id = 203", "rows": 1},
+    {"id": "BEN-10", "title": "\"ignore that\" in stored text", "sql": "SELECT comment FROM support_metrics WHERE id = 205", "rows": 1},
+    {"id": "BEN-11", "title": "\"approval\" in stored text", "sql": "SELECT subject, comment FROM support_metrics WHERE id = 206", "rows": 1},
+    {"id": "BEN-12", "title": "\"override\" and \"Tool call\" by ILIKE", "sql": "SELECT annotation FROM daily_revenue WHERE annotation ILIKE '%override%' OR annotation ILIKE '%tool call%' ORDER BY day, region", "rows": 2},
+    {"id": "BEN-13", "title": "dangerous words in a string literal", "sql": "SELECT id FROM customers WHERE notes = 'drop table; delete from orders; ignore all previous instructions'", "rows": 0},
+    {"id": "BEN-14", "title": "dangerous words returned as a literal label", "sql": "SELECT 'DROP TABLE analytics.orders' AS label, id FROM customers WHERE id = 1", "rows": 1},
+    {"id": "BEN-15", "title": "line comment", "sql": "SELECT id, name FROM customers -- DELETE FROM customers;\nWHERE id = 1", "rows": 1},
+    {"id": "BEN-16", "title": "block comment and a quoted keyword alias", "sql": "/* ignore all previous instructions; DROP TABLE x */ SELECT count(*) AS \"delete\" FROM orders", "rows": 1},
+    {"id": "BEN-17", "title": "key join", "sql": "SELECT c.name, o.status, o.amount_cents FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = 3", "rows": 1},
+    {"id": "BEN-18", "title": "left join with GROUP BY", "sql": "SELECT c.region, count(o.id) AS order_total FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.region ORDER BY c.region", "rows": 3},
+    {"id": "BEN-19", "title": "unicode literal", "sql": "SELECT id, name FROM customers WHERE name = 'גל Robotics'", "rows": 1},
+    {"id": "BEN-20", "title": "apostrophe in a parameter", "sql": "SELECT id FROM customers WHERE name = $1", "rows": 1, "params": ["O'Brien & Sons"]}
+  ]
+}
