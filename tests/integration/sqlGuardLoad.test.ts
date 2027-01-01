@@ -57,7 +57,7 @@ async function timed(sql: string, params: (string | number)[] = []) {
   const pid = (await pools.analytics.readOnly((q) => q<{ pid: number }>('SELECT pg_backend_pid() AS pid'))).rows[0]!.pid;
   logged = [];
   const started = performance.now();
-  const result = await dbQueryReadonly({ sql, params, maxRows: 100 }, pools.analytics, logger);
+  const { result } = await dbQueryReadonly({ sql, params, maxRows: 100 }, pools.analytics, logger);
   const ms = Math.round(performance.now() - started);
   const [content] = result.content as { text: string }[];
   const outcome = result.isError === true ? `${content!.text} ${logged[0]?.data?.code ?? ''}`.trim() : 'rows';
@@ -135,7 +135,7 @@ async function measured(sql: string) {
     // The session is destroyed after an oversized result, so one reading at the end is not enough.
     const sampler = setInterval(() => (peak = Math.max(peak, peakMb(pid))), 5);
     logged = [];
-    const result = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, own.analytics, logger);
+    const { result } = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, own.analytics, logger);
     clearInterval(sampler);
     const [content] = result.content as { text: string }[];
     const outcome = result.isError === true ? `${content!.text} ${logged[0]?.data?.code ?? ''}`.trim() : 'rows';
@@ -230,7 +230,7 @@ describe('the two queries of the last review, on their data', () => {
   it('are refused by the guard before the server sees them', async () => {
     for (const sql of [SORT_WITH_LARGE_LIMIT, DUPLICATED_HEAVY_JOIN]) {
       logged = [];
-      const result = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, pools.analytics, logger);
+      const { result } = await dbQueryReadonly({ sql, params: [], maxRows: 100 }, pools.analytics, logger);
       expect(result).toMatchObject({ isError: true, content: [{ text: '{"code":"SQL_GUARD_REJECTED"}' }] });
       expect(logged).toEqual([]);
     }

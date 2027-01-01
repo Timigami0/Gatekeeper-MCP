@@ -39,12 +39,15 @@ const initialize = (id: number) => ({
 
 let pools: Pools;
 let env: Record<string, string>;
+let auditKey: Buffer;
 const logger = createLogger(() => {});
 
 beforeAll(async () => {
   await prepareDatabase();
   env = gatewayEnv();
-  pools = createPools(loadConfig(env), logger);
+  const config = loadConfig(env);
+  auditKey = config.auditHmacKey;
+  pools = createPools(config, logger);
 });
 
 afterAll(async () => {
@@ -52,7 +55,7 @@ afterAll(async () => {
   await resetCluster();
 });
 
-const handlerWith = (options: HttpOptions) => createHttpHandler({ analytics: pools.analytics, logger }, options);
+const handlerWith = (options: HttpOptions) => createHttpHandler({ analytics: pools.analytics, app: pools.app, auditKey, logger }, options);
 const signedIn: HttpOptions = { authenticate: async () => principal('read:db') };
 
 function post(body: unknown, headers: Record<string, string> = {}): Request {
@@ -72,7 +75,7 @@ const answer = async (response: Response) =>
   [response.status, ((await response.json()) as { error?: { code: number } }).error?.code] as const;
 
 describe('Streamable HTTP', () => {
-  it('denies every request by default: there is no authentication yet', async () => {
+  it('denies every request without a token that is in api_tokens', async () => {
     let built = 0;
     const handler = handlerWith({ build: (...args) => ((built += 1), buildServer(...args)) });
     for (const request of [
@@ -294,7 +297,7 @@ describe('stdio', () => {
   it.each([
     ['no identity', { GATEKEEPER_STDIO_TENANT_ID: '' }],
     ['an unknown scope', { GATEKEEPER_STDIO_SCOPES: 'root' }],
-    ['no database settings outside development', { NODE_ENV: '' }],
+    ['no database settings outside development', { NODE_ENV: '', APP_DATABASE_URL: '' }],
   ])('refuses to start with %s, writing nothing to stdout', { timeout: 40_000 }, async (_label, extraEnv) => {
     const { status, stdout, stderr } = await rawStdio([], { expected: 0, extraEnv });
     expect([status, stdout.length]).toEqual([1, 0]);
@@ -340,6 +343,9 @@ describe('Inspector CLI smoke over stdio', () => {
     expect((JSON.parse(listed.stdout) as { tools: { name: string }[] }).tools.map((t) => t.name)).toEqual([
       'db_list_schema',
       'db_query_readonly',
+      'task_enqueue',
+      'task_get_status',
+      'task_request_action',
     ]);
     const called = inspect('modern', '--method', 'tools/call', '--tool-name', 'db_query_readonly', '--tool-arg', 'sql=SELECT 3 AS three');
     expect(called.status, called.stderr).toBe(0);

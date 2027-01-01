@@ -1,8 +1,7 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { AnalyticsDb } from '../db/pools.js';
 import type { Logger } from '../log/logger.js';
 import { TABLES, TABLE_SCHEMA } from '../policy/sqlGuard.js';
-import { failed, ok } from './result.js';
+import { refused, succeeded, type ToolOutcome } from './result.js';
 
 interface ColumnRow {
   table_name: string;
@@ -11,7 +10,7 @@ interface ColumnRow {
   is_nullable: string;
 }
 
-export async function dbListSchema(analytics: AnalyticsDb, logger: Logger): Promise<CallToolResult> {
+export async function dbListSchema(analytics: AnalyticsDb, logger: Logger): Promise<ToolOutcome> {
   try {
     const { rows } = await analytics.readOnly((query) =>
       query<ColumnRow>(
@@ -22,7 +21,7 @@ export async function dbListSchema(analytics: AnalyticsDb, logger: Logger): Prom
         [TABLE_SCHEMA, TABLES],
       ),
     );
-    return ok({
+    return succeeded({
       schema: TABLE_SCHEMA,
       tables: TABLES.map((name) => ({
         name,
@@ -33,6 +32,6 @@ export async function dbListSchema(analytics: AnalyticsDb, logger: Logger): Prom
     });
   } catch (error) {
     logger.warn('schema listing failed', { code: (error as { code?: unknown }).code });
-    return failed('QUERY_FAILED');
+    return refused('QUERY_FAILED');
   }
 }

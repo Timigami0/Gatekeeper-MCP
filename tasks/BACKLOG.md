@@ -2,7 +2,7 @@
 
 Twelve cards, 1.1 to 4.3. The week is the first digit. Plan, layout, and the open-question register are in [`docs/plan.md`](../docs/plan.md).
 
-The spec gives only the card range and a few notes (Card 1.3 verifies SDK API names and the libpg-query PG 16/17 pin; Card 4.1 is the local+CI demo). The rest of this breakdown is a proposal awaiting Overlord approval. No card has started. All named tests are planned; none is written.
+The spec gives only the card range and a few notes (Card 1.3 verifies SDK API names and the libpg-query PG 16/17 pin; Card 4.1 is the local+CI demo). The rest of this breakdown is a proposal awaiting Overlord approval. Tracking note: Cards 1.1 to 1.3 are done. The Week 2 run groups work differently from Cards 2.1 to 2.3; see [`docs/status.md`](../docs/status.md#week-2-run). Card gates here are unchanged.
 
 ## Rules for every card
 

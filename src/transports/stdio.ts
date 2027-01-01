@@ -30,7 +30,7 @@ try {
   // Error names only: a parse error message can quote the input.
   const report = (error: Error) => logger.warn('stdio transport error', { name: error.name });
   process.stdout.on('error', report);
-  serveStdio(() => buildServer({ analytics: pools.analytics, logger }, principal), {
+  serveStdio(() => buildServer({ analytics: pools.analytics, app: pools.app, auditKey: config.auditHmacKey, inboxDir: config.approvalInboxDir, logger }, principal), {
     legacy: 'reject',
     transport: new StdioServerTransport(process.stdin, wire, { maxBufferSize: MAX_MESSAGE_BYTES }),
     onerror: report,

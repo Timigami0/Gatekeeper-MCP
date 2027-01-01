@@ -1,16 +1,19 @@
 # Status
 
-**Snapshot (Card 1.3: ACCEPTED; `reject_count` 1)**
+**Snapshot**
 
-1. Task 0, Card 1.1 (`44b5d30`) and Card 1.2 (`932e191`) are accepted and pushed to `week1/foundation-core`.
-2. **Card 1.3 is accepted.** An independent review accepted [the final fix round](#this-round-fixes-for-rejection-5-accepted).
-3. `b582798` (first design), `b4617c8` (rejected redesign) and `16240b2` (the last rejected state) are pushed backups of rejected code; none of them is a state to merge on its own.
-4. Card 2.1 is not started. Nothing is merged or deployed.
+1. Week 1 (Task 0, Cards 1.1 to 1.3) is done and merged into `main` (`6d415dc`).
+2. [Week 2 run](#week-2-results) ended: Tasks 0 to 3 accepted and pushed on `week2/policy-hitl-http`.
+3. No Week 2 card (2.1 to 2.3) is closed; runner and cancel (Card 3.x) are not built.
+4. Nothing is deployed. No Week 2 PR, merge or CI.
+5. Next: [human steps](#human-steps) and [open minor findings](#open-minor-findings).
 
 ## Current state
 
-- Phase: Week 1 build. The docs were merged into `main` by the Overlord via PR #1 (merge commit `bec39c2`).
-- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Cards 1.1 and 1.2 passed independent review. Card 1.3 passed independent review after five rejections. Cards 2.1 to 4.3 are not started.
+- Phase: Week 2 day run, ended. See [Week 2 results](#week-2-results).
+- Merged: the docs via PR #1 (merge commit `bec39c2`), and Week 1 via PR #2, squash-merged as commit `6d415dc469127919ae8e7ca30ff736df6d68cb0f` from head `f631a92`. Branch `week1/foundation-core` is kept. Earlier "nothing is merged" statements are stale.
+- Cards: 1.1 to 4.3 in [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Card 1.1 (`44b5d30`), Card 1.2 (`932e191`) and Card 1.3 passed independent review, Card 1.3 after five rejections. Cards 2.1 to 4.3 are not recorded as closed; the accepted Week 2 work is under [Week 2 results](#week-2-results).
+- `b582798` (first design), `b4617c8` (rejected redesign) and `16240b2` (the last rejected state) are pushed backups of rejected code; none of them is a state to merge on its own.
 - `reject_count`: Task 0 (this status sync) 1, Card 1.1 1, Card 1.2 1, Card 1.3 2 on the first design (BLOCKED), reset to 0 by the Overlord for the redesign, then 2 (BLOCKED), reset to 0 by the Overlord for this pass, now 1 (kept at 1 for the final fix round; a second rejection blocks the card). The docs review reached 3 at Round 3 (see below). The first Round 4 review then rejected `tasks/BACKLOG.md` as well, which makes 4; the one-line fix was accepted afterwards.
 - `scripts/check.sh`: exists since Card 1.1. `CLAUDE.md` section 12 still says it does not.
 - Docs review: Round 3 was **REJECTED** for two files. Round 4 was accepted after a one-line fix (see below).
@@ -23,7 +26,7 @@ These are decisions, not proposals.
 - **OP4:** `gatekeeper_approver` gets `SELECT`, `INSERT`, `UPDATE` on `tenant_audit_heads` (for `FOR UPDATE` chain locking) and `INSERT` only on `audit_events` (no `UPDATE`, `DELETE`, or `TRUNCATE`).
 - **DB1:** analytics is shared across tenants for the MVP.
 - **Card 1.3:** unblock it by narrowing the allowed SQL rather than patching the known holes. `reject_count` is reset to 0 for this attempt.
-- **Push cap:** 9 on `origin` `week1/foundation-core`, raised from 8 (and before that from 6). 8 are used; the 8th is the accepted Card 1.3 commit, the 7th is the backup `16240b2`, the 6th the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
+- **Push cap (Week 1; the Week 2 cap is under [Week 2 run](#week-2-run)):** 9 on `origin` `week1/foundation-core`, raised from 8 (and before that from 6). 8 are used; the 8th is the accepted Card 1.3 commit, the 7th is the backup `16240b2`, the 6th the backup `b4617c8`. The local tag `card-1.3-rejected-r2` points to `b4617c8`, but the push that included the tag was refused (HTTP 403), so the tag is not on GitHub.
 - **Card 1.3 acceptance rule** (`reject_count` reset to 0 for this pass):
   - `sqlGuard.ts` must block scope escapes outside the four analytics tables, huge-number and timeout calculation blowups, and known structural denial-of-service shapes, both new proofs of concept included.
   - Arbitrary PostgreSQL planner memory inside a memory-capped analytics database container or process is accepted as a contained infrastructure boundary, provided a runaway query fails cleanly without corrupting data or affecting `gatekeeper_app`.
@@ -40,13 +43,122 @@ The Overlord told the run to apply minimal conservative MVP defaults.
 - **DB3:** an `AFTER INSERT` trigger on `tenants` creates the `tenant_audit_heads` row.
 - **DB4:** approval statuses are `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`. A stale `target_version` refusal rolls back and leaves the approval `PENDING`. There is no later marking in the MVP.
 
+## Week 2 run
+
+Branch `week2/policy-hitl-http`, off `main`. At most 6 pushes. No tags, no merge, no deploy. Stop before Card 3.1. No runner in this run.
+
+### Task mapping
+
+The Overlord's mapping differs from [`tasks/BACKLOG.md`](../tasks/BACKLOG.md). Card gates there are unchanged.
+
+| Task | Card | Content |
+| --- | --- | --- |
+| 1 | 2.1 | Identity, rate limits, audit chain, injection telemetry, manifest, `gatekeeper://audit/recent` |
+| 2 | 2.2 | `task_enqueue`, `task_get_status` (BACKLOG has these in 3.1), `task_request_action`, token CLIs, `npm run approve` |
+| 3 | 2.3 | HTTP transport on `node:http`. The `evals/` and flood-eval files of BACKLOG 2.3 are outside this run's write scope and stay open |
+
+### Overlord decisions for this run
+
+- `db/roles.sql` may be edited, only to let `gatekeeper_token_admin` insert audit rows and lock and update the audit chain head, so that `token:create` and `token:revoke` are audited.
+- `EXPORT_CSV_DRYRUN` is built from the columns and rows carried in the request payload (covered by the payload hash). No new database access.
+
+### Adopted readings
+
+Conservative defaults adopted for this run. These are readings, not Overlord decisions.
+
+- **DB5:** fixed one-minute windows.
+- **SD2:** stdio is not rate limited by the per-token bucket (there is no token row).
+- **SD3:** authenticated denials are audited. Refused approvals roll back and leave no audit row.
+- **OQ21:** `row_hash` covers every stored audit column plus `prev_hash`.
+- **OQ20:** `approved_by` comes from an operator environment variable.
+- **OQ13:** `task_request_action` accepts non-terminal tasks in `PENDING` or `RUNNING`.
+- **OQ16:** the stdout ban covers server code. Operator CLIs may print a new token.
+
+### Carry-forward notes
+
+In BACKLOG, Cards 2.1 and 2.3 have no carry-forward notes. Those of Card 2.2 are minor items 34 to 38; item 37 is also relevant to Card 3.1. Items 34 to 40, quoted from [Minor items](#minor-items-not-blocking):
+
+| Enforced by | Item |
+| --- | --- |
+| Task 2 | "34. The argv-secret case leaves the code TBD and names no option; set both so it cannot pass on a parse error. `APPROVAL_SECRET_INVALID` may fit." |
+| Task 2 | "35. "Exactly ten codes" (REQ-APPR-011) should be limited to `APPROVAL_` codes, given the TBD not-confirmed and argv refusals." |
+| Task 2 | "36. The positive control for `approve_without_confirmation_applies_nothing` should pipe the same answer as case (c)." |
+| Task 2 | "37. Overlap case (i) needs the roles' `lock_timeout` (TBD) not to expire before the test commits." |
+| Task 2 | "38. The hash-only second case does not state which removal turns it red." |
+| Card 3.1 | "39. The step commit should state that the locked task read comes first, before any insert that references the task." |
+| Card 3.2 | "40. The refused-step audit row partly touches SD3, which is not a Card 3.2 blocker." |
+
+## Week 2 results
+
+The run has ended. No BACKLOG card or gate is closed by this record. There are no transaction hashes.
+
+| Task | Commit (pushed) | `reject_count` | Result |
+| --- | --- | --- | --- |
+| 0, status sync | `f6e667a` | 1 | Rejected on evidence only (the reviewer had no diff), then accepted |
+| 1, identity, limits, audit, injection, manifest | `28d1f0f` | 1 | Rejected because the chain verifier ignored rows past the head; fixed and accepted by a fresh reviewer. Unit 700, integration 150 |
+| 2, task tools, token CLIs, approve | `e3b9692` | 0 | Accepted. Unit 712, integration 209 |
+| 3, HTTP transport | `ce166a0` | 0 | Accepted. Unit 723, integration 235 |
+
+4 of the 6 pushes were used before the push of this status record. No PR, merge, deploy or CI.
+
+No Week 2 card is closed, 2.2 included. Cards 2.1 and 2.3 also have work outside this run: `evals/` (runner, adversarial and benign cases, `mcp06`) is outside this run's write scope, and header casing verification is not recorded in [`decisions.md`](decisions.md). There is no runner or cancel (Card 3.x).
+
+### Checked
+
+- `scripts/check.sh` exited 0 on each accepted tree. Test counts for Tasks 1 to 3 are in the table above.
+- `npm audit`: 2 moderate advisories (`minimatch` and a package using it), below the failing level. No dependency changed.
+
+### NOT tested
+
+- CI, PostgreSQL 17, other Node versions, a database with real TLS, and production-mode boot.
+- Non-loopback, IPv6 or proxied HTTP, and load.
+- Separate-OS-user isolation.
+- Claude Code as a client.
+- Evals.
+
+### Further adopted readings
+
+In addition to the [adopted readings](#adopted-readings) above. These are readings, not Overlord decisions.
+
+- CLIs print to stderr.
+- The export summary is stored at request time and recompared at approval.
+- Only the task's own requester may request an action on it.
+- Over HTTP, the status codes include 403, 429 and 503.
+- A database failure during token lookup gives 401.
+- Subscriptions are refused.
+
+### Open minor findings
+
+- The requester recheck is not bound to the actor, and the app role can repoint `tasks.requested_by_token_id` (`approve.ts`).
+- No test covers the ticket row lock.
+- An expired approval, or a crash before the inbox write, leaves the task stuck in `AWAITING_APPROVAL`.
+- Idempotency keys are tenant-wide.
+- Request body limits are below the 64 KiB CSV cap.
+- Inbox files are never removed.
+- Calls with non-object arguments or unknown tool or resource names are neither charged nor audited, and stdio invalid-argument calls are not audited (SD3 open).
+- A second `Origin` header line can pass the `Origin` gate (a token is still needed).
+- `close()` still serves new requests on a busy kept-alive connection.
+- The connection limit is untested.
+- Residual risk: a shared OS user can read files restricted to mode 0600.
+
+Fixed: a BC-date edit is now detected.
+
+### Human steps
+
+These files are outside this run's write scope.
+
+- Add to `.env.example`, the README and `deploy/`: `APPROVAL_INBOX_DIR`, `APPROVER_DATABASE_URL`, `APPROVER_OPERATOR_ID`, `ADMIN_APPROVE_SECRET_HASH`, `ADMIN_APPROVE_SECRET`, `APPROVAL_TOKEN`, `TOKEN_ADMIN_DATABASE_URL`, `TOKEN_ADMIN_OPERATOR_ID`, `GATEKEEPER_HTTP_HOST`, `GATEKEEPER_HTTP_PORT`, `GATEKEEPER_HTTP_ALLOWED_HOSTS`, `GATEKEEPER_HTTP_ALLOWED_ORIGINS`, and the `start:http` script.
+- `ADMIN_APPROVE_SECRET_HASH` has the format `scrypt:<salt hex>:<key hex>` (N=32768, r=8, p=1, 32-byte key). No command generates it.
+- Re-apply `db/roles.sql` on existing databases.
+- No command creates a tenant.
+
 ## Docs not yet matching these decisions
 
 These are outside this run's write scope.
 
 - `docs/architecture.md`, `docs/decisions.md`, `docs/plan.md`, and `docs/requirements.md` still show OP3, OP4, and DB1 to DB4 as open or proposed. `docs/feature-map.md` does too, in its register.
 - This run names the migrations `0001_analytics_init.sql` and `0002_app_init.sql`. `tasks/BACKLOG.md` and `docs/architecture.md` say `0001_analytics` and `0002_app`.
-- Existing text in `tasks/BACKLOG.md` is also stale where this run's decisions apply: the "No card has started" line, the OP3, OP4 and DB1 to DB4 entries in the "Blocked by" lines of Cards 2.1 and 2.2, and the "proposal" wording for DB2 and the OP3 grant in Card 1.2. The run instructions name the `_init` migration files.
+- Existing text in `tasks/BACKLOG.md` is also stale where this run's decisions apply: the OP3, OP4 and DB1 to DB4 entries in the "Blocked by" lines of Cards 2.1 and 2.2, and the "proposal" wording for DB2 and the OP3 grant in Card 1.2. The run instructions name the `_init` migration files.
 
 Stale in `docs/decisions.md` (edits deferred by the Overlord):
 
@@ -184,7 +296,8 @@ Second strike for the docs task. Ten blocking findings. Verdicts per file:
 
 ## Needed from the Overlord
 
-- Approval of the proposed card split, which puts the approval core in Week 2 (Card 2.2).
+- Optional cleanup: the description of PR #2 on GitHub carries an auto-added "Generated by" footer.
+- Confirmation or correction of the [adopted readings](#adopted-readings) for the Week 2 run. The table below still lists those points. (The Week 2 task mapping puts the approval core in Week 2, so the card-split approval is no longer listed.)
 - Confirmation or correction of statements the documents mark "reading" or "proposal".
 - Decisions on the blockers below. Register: [`docs/plan.md`](plan.md#open-questions).
 
@@ -477,10 +590,8 @@ Not built or not accepted:
 - The compose file in `deploy/`: the official `postgres:16` image and its entrypoint did not run (no Docker). Only its shell script ran, with stand-ins for `gosu`, `install` and the entrypoint. The 448 MB `ulimit` with 128 MB `shared_buffers` was not measured.
 - Memory limits in real containers or cgroup v2, large tables, several gateway processes, and more than 2 active sessions on the server.
 - The collation check on PostgreSQL 17 (its builtin provider is refused by the condition, but was not run).
-- Auth, token create and revoke, scopes, tenancy, rate limits, redaction, and the audit hash chain.
-- Injection telemetry is not built.
-- Task tools, approval and cancel CLIs, and the bounded runner.
-- The 30 adversarial cases, 20 benign cases, flood test, latency threshold, and Inspector CLI end-to-end run.
+- The cancel CLI and the bounded runner are not built. What the Week 2 run did not test is under [Week 2 results](#week-2-results).
+- The 30 adversarial cases, 20 benign cases, latency threshold, and Inspector CLI end-to-end run.
 - CI workflow.
 
 External facts still TO VERIFY:
